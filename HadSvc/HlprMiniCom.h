@@ -1,5 +1,6 @@
 #pragma once
 #include <Windows.h>
+#include <atomic>
 
 class HlprMiniPortIpc
 {
@@ -13,6 +14,10 @@ public:
 	bool SetRuleProcess(PVOID64 rulebuffer, unsigned int buflen, unsigned int processnamelen);
 
 private:
+	std::atomic<bool> m_stopping{ false };
+	HANDLE m_stopEvent = nullptr;
+	HANDLE m_connectThread = nullptr;
+	HANDLE m_receiveThread = nullptr;
 };
 
 

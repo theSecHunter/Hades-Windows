@@ -27,6 +27,15 @@ unsigned int	g_processnamelen = 0;
 PFLT_PORT       gServerPort;
 static BOOLEAN  g_unDriverLoadFlag = FALSE;
 static BOOLEAN  g_Win10Version = FALSE;
+static BOOLEAN g_miniInitialized = FALSE;
+static BOOLEAN g_ioInitialized = FALSE;
+static BOOLEAN g_processInitialized = FALSE;
+static BOOLEAN g_threadInitialized = FALSE;
+static BOOLEAN g_imageInitialized = FALSE;
+static BOOLEAN g_registerInitialized = FALSE;
+static BOOLEAN g_wmiInitialized = FALSE;
+static BOOLEAN g_fileInitialized = FALSE;
+static BOOLEAN g_sessionInitialized = FALSE;
 
 typedef NTSTATUS(*PfnNtQueryInformationProcess) (
     __in HANDLE ProcessHandle,
@@ -133,15 +142,25 @@ VOID driverUnload(
 
     PAGED_CODE();
 
+    FsFltPortDelete();
+    if (g_ioInitialized)
+        devctrl_ioThreadFree();
+    if (g_sessionInitialized) Session_Free();
+    if (g_fileInitialized) File_Free();
+    if (g_wmiInitialized) Wmi_Free();
+    if (g_registerInitialized) Register_Free();
+    if (g_imageInitialized) Imagemod_Free();
+    if (g_threadInitialized) Thread_Free();
+    if (g_processInitialized) Process_Free();
+    if (g_ioInitialized) devctrl_free();
+    if (g_miniInitialized) FsMiniFree();
+    g_sessionInitialized = g_fileInitialized = g_wmiInitialized = FALSE;
+    g_registerInitialized = g_imageInitialized = g_threadInitialized = FALSE;
+    g_processInitialized = g_ioInitialized = g_miniInitialized = FALSE;
     if (g_processname) {
         ExFreePoolWithTag(g_processname, 'CM');
         g_processname = NULL;
     }
-
-    FsFltPortDelete();
-    FsMiniFree();
-    devctrl_free();
-    devctrl_ioThreadFree();
     return;
 }
 
@@ -166,31 +185,16 @@ NTSTATUS
     status = FsMiniInitialize(DriverObject);
     if (!NT_SUCCESS(status))
         return status;
-    status = FsMiniStartFilter();
-    if (!NT_SUCCESS(status))
-        return status;
-    status = FsFltPortInitialize();
-    if (!NT_SUCCESS(status))
-    {
-        FsMiniFree();
-        return status;
-    }
+    g_miniInitialized = TRUE;
     
     int i = 0;
-    for (i = 0; i < IRP_MJ_MAXIMUM_FUNCTION; ++i)
+    for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i)
     {
         DriverObject->MajorFunction[i] = (PDRIVER_DISPATCH)devctrl_dispatch;
     }
     
     DriverObject->DriverUnload = driverUnload;
     
-	// Init Event Handler
-    status = devctrl_ioInit(DriverObject);
-    if (!NT_SUCCESS(status))
-    {
-        return 0;
-    }
-
     // Get System Version
     RTL_OSVERSIONINFOEXW osver;
     RtlSecureZeroMemory(&osver, sizeof(osver));
@@ -198,7 +202,7 @@ NTSTATUS
     status = RtlGetVersion((PRTL_OSVERSIONINFOW)&osver);
     if (!NT_SUCCESS(status))
     {
-        return 0;
+        goto Cleanup;
     }
 
     // Os <= Win8 (FileObject 8.1也可能PG)
@@ -215,45 +219,71 @@ NTSTATUS
 
     InitGloableFunction_Process();
     if (!ZwQueryInformationProcess)
-        return FALSE;
+    {
+        status = STATUS_PROCEDURE_NOT_FOUND;
+        goto Cleanup;
+    }
 
     do {
         g_processname = VerifierExAllocatePoolTag(260 * (260 * sizeof(WCHAR)), 'CM');
         if (!g_processname)
-            return status;
+        {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
 
+        g_processInitialized = TRUE;
         status = Process_Init();
         if (!NT_SUCCESS(status))
-            return status;
+            break;
 
+        g_threadInitialized = TRUE;
         status = Thread_Init();
         if (!NT_SUCCESS(status))
-            return status;
+            break;
 
+        g_imageInitialized = TRUE;
         status = Imagemod_Init();
         if (!NT_SUCCESS(status))
-            return status;
+            break;
 
+        g_registerInitialized = TRUE;
         status = Register_Init(DriverObject);
         if (!NT_SUCCESS(status))
-            return status;
+            break;
 
+        g_wmiInitialized = TRUE;
         status = Wmi_Init();
         if (!NT_SUCCESS(status))
-            return status;
+            break;
 
         if (g_Win10Version)
         {
+            g_fileInitialized = TRUE;
             status = File_Init(DriverObject);
             if (!NT_SUCCESS(status))
-                return status;
+                break;
         }
 
+        g_sessionInitialized = TRUE;
         status = Session_Init(DriverObject);
         if (!NT_SUCCESS(status))
-            return status;
+            break;
+
+        // Publish the device only after callback queues and rules are initialized.
+        g_ioInitialized = TRUE;
+        status = devctrl_ioInit(DriverObject);
+        if (!NT_SUCCESS(status))
+            break;
+        status = FsFltPortInitialize();
+        if (!NT_SUCCESS(status))
+            break;
+        status = FsMiniStartFilter();
 
     } while (0);
 
+Cleanup:
+    if (!NT_SUCCESS(status))
+        driverUnload(DriverObject);
 	return status;
 }

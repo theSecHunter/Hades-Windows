@@ -12,6 +12,7 @@ static  KSPIN_LOCK g_imagemod_ips_monitorlock = 0;
 static KSPIN_LOCK               g_imagemodlock = 0;
 static NPAGED_LOOKASIDE_LIST    g_imagemodList;
 static IMAGEMODDATA             g_imagemodQueryhead;
+static BOOLEAN g_imageCallbackRegistered = FALSE;
 
 #define STACK_WALK_WEIGHT 20
 NTKERNELAPI UCHAR* PsGetProcessImageFileName(__in PEPROCESS Process);
@@ -136,8 +137,15 @@ void Process_NotifyImage(
 	imagemodinfo.systemmodeimage = ImageInfo->SystemModeImage;
 	imagemodinfo.imagebase = (__int64)ImageInfo->ImageBase;
 	imagemodinfo.imagesize = (__int64)ImageInfo->ImageSize;
-	if (FullImageName && FullImageName->Length)
-		memcpy(imagemodinfo.imagename, FullImageName->Buffer, FullImageName->Length);
+	if (FullImageName && FullImageName->Buffer &&
+		FullImageName->Length <= FullImageName->MaximumLength &&
+		FullImageName->Length % sizeof(WCHAR) == 0)
+	{
+		size_t nameLength = FullImageName->Length;
+		if (nameLength > sizeof(imagemodinfo.imagename) - sizeof(WCHAR))
+			nameLength = sizeof(imagemodinfo.imagename) - sizeof(WCHAR);
+		memcpy(imagemodinfo.imagename, FullImageName->Buffer, nameLength);
+	}
 
 	PIMAGEMODBUFFER pImagebuf = NULL;
 	pImagebuf = Imagemod_PacketAllocate(sizeof(IMAGEMODINFO));
@@ -176,15 +184,20 @@ NTSTATUS Imagemod_Init(void)
 
 	// See: Available starting with Windows 2000.
 	// Msdn: https://docs.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetloadimagenotifyroutine
-	PsSetLoadImageNotifyRoutine(Process_NotifyImage);
-	return STATUS_SUCCESS;
+	NTSTATUS status = PsSetLoadImageNotifyRoutine(Process_NotifyImage);
+	g_imageCallbackRegistered = NT_SUCCESS(status);
+	return status;
 }
 
 void Imagemod_Free(void)
 {
+	if (g_imageCallbackRegistered)
+	{
+		PsRemoveLoadImageNotifyRoutine(Process_NotifyImage);
+		g_imageCallbackRegistered = FALSE;
+	}
 	Imagemod_Clean();
 	ExDeleteNPagedLookasideList(&g_imagemodList);
-	PsRemoveLoadImageNotifyRoutine(Process_NotifyImage);
 }
 
 void Imagemod_Clean(void)

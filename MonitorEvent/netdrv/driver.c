@@ -12,6 +12,7 @@
 #include <in6addr.h>
 #include <ip2string.h>
 #include <stdlib.h>
+#include <wdmsec.h>
 
 DRIVER_INITIALIZE DriverEntry;
 static PDEVICE_OBJECT g_deviceControl;
@@ -72,16 +73,20 @@ NTSTATUS driver_init(
 {
 	UNREFERENCED_PARAMETER(registryPath);
 	NTSTATUS status = STATUS_SUCCESS;
+	static const GUID deviceClass = { 0xf17997fa, 0x930f, 0x4579, { 0x9e, 0xd0, 0x7c, 0x7f, 0x51, 0x1e, 0x72, 0xaa } };
+	UNICODE_STRING sddl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
 	RtlInitUnicodeString(&u_devicename, L"\\Device\\HadesNetMonx");
 	RtlInitUnicodeString(&u_devicesyslink, L"\\DosDevices\\HadesNetMonx");
 
-	status = IoCreateDevice(driverObject,
+	status = IoCreateDeviceSecure(driverObject,
 		0,
 		&u_devicename,
 		FILE_DEVICE_UNKNOWN,
 		FILE_DEVICE_SECURE_OPEN,
 		FALSE,
+		&sddl,
+		&deviceClass,
 		&g_deviceControl);
 	if (!NT_SUCCESS(status)){
 		return status;
@@ -91,6 +96,8 @@ NTSTATUS driver_init(
 
 	status = IoCreateSymbolicLink(&u_devicesyslink, &u_devicename);
 	if(!NT_SUCCESS(status)){
+		IoDeleteDevice(g_deviceControl);
+		g_deviceControl = NULL;
 		return status;
 	}
 
@@ -141,7 +148,7 @@ NTSTATUS DriverEntry(
 	NTSTATUS nStatus = STATUS_SUCCESS;
 
 	int i = 0;
-	for (i = 0; i < IRP_MJ_MAXIMUM_FUNCTION; ++i)
+	for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i)
 	{
 		driverObject->MajorFunction[i] = (PDRIVER_DISPATCH)devctrl_dispatch;
 	}

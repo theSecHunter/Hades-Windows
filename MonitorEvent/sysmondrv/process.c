@@ -20,6 +20,7 @@ static  KSPIN_LOCK  g_proc_ipslock = 0;
 static KSPIN_LOCK               g_processlock = 0;
 static NPAGED_LOOKASIDE_LIST    g_processList;
 static PROCESSDATA              g_processQueryhead;
+static BOOLEAN g_processCallbackRegistered = FALSE;
 
 static VOID Process_NotifyProcessEx(
     _Inout_ PEPROCESS Process,
@@ -95,6 +96,7 @@ static VOID Process_NotifyProcessEx(
         sl_lock(&g_processQueryhead.process_lock, &lh);
         InsertHeadList(&g_processQueryhead.process_pending, &pinfo->pEntry);
         sl_unlock(&lh);
+        devctrl_pushinfo(NF_PROCESS_INFO);
         return;
     }
     else
@@ -139,15 +141,20 @@ NTSTATUS Process_Init(void) {
 
     // See: Available starting with Windows Vista with SP1 and Windows Server 2008.
     // Msdn: https://docs.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreateprocessnotifyroutineex
-	PsSetCreateProcessNotifyRoutineEx((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)Process_NotifyProcessEx, FALSE);
-    return STATUS_SUCCESS;
+	NTSTATUS status = PsSetCreateProcessNotifyRoutineEx(Process_NotifyProcessEx, FALSE);
+    g_processCallbackRegistered = NT_SUCCESS(status);
+    return status;
 }
 void Process_Free(void)
 {
+    if (g_processCallbackRegistered)
+    {
+        PsSetCreateProcessNotifyRoutineEx(Process_NotifyProcessEx, TRUE);
+        g_processCallbackRegistered = FALSE;
+    }
     // Set Close Monitro
     Process_Clean();
     ExDeleteNPagedLookasideList(&g_processList);
-    PsSetCreateProcessNotifyRoutineEx((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)Process_NotifyProcessEx, TRUE);
 }
 void Process_Clean(void)
 {

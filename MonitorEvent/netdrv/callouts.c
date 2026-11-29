@@ -77,6 +77,37 @@ typedef enum _NF_DIRECTION
 #define NFSDK_RECV_SUBLAYER_NAME L"Dark Recv Sublayer"
 #define NFSDK_PROVIDER_NAME L"Dark Provider"
 
+static ULONG callout_copyProcessPath(WCHAR* destination, ULONG destinationSize,
+	const FWPS_INCOMING_METADATA_VALUES* metadata)
+{
+	ULONG bytesToCopy;
+
+	if (!destination || destinationSize < sizeof(WCHAR))
+	{
+		return 0;
+	}
+	destination[0] = L'\0';
+	if (!metadata ||
+		!FWPS_IS_METADATA_FIELD_PRESENT(metadata, FWPS_METADATA_FIELD_PROCESS_PATH) ||
+		!metadata->processPath || !metadata->processPath->data)
+	{
+		return 0;
+	}
+
+	bytesToCopy = metadata->processPath->size;
+	if (bytesToCopy > destinationSize - sizeof(WCHAR))
+	{
+		bytesToCopy = destinationSize - sizeof(WCHAR);
+	}
+	bytesToCopy -= bytesToCopy % sizeof(WCHAR);
+	if (bytesToCopy)
+	{
+		RtlCopyMemory(destination, metadata->processPath->data, bytesToCopy);
+	}
+	destination[bytesToCopy / sizeof(WCHAR)] = L'\0';
+	return bytesToCopy;
+}
+
 // OutPut
 inline void DbgPrintAddress(int ipFamily, void* addr, char* name, UINT64 id)
 {
@@ -119,7 +150,7 @@ VOID helper_callout_classFn_TCPFflowEstablished(
 		classifyOut->actionType = FWP_ACTION_PERMIT;
 		if (filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)
 		{
-			classifyOut->flags &= ~FWPS_RIGHT_ACTION_WRITE;
+			classifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
 		}
 		return;
 	}
@@ -187,8 +218,8 @@ VOID helper_callout_classFn_TCPFflowEstablished(
 	}
 
 	flowContextLocal->processId = inMetaValues->processId;
-	flowContextLocal->processPathSize = inMetaValues->processPath->size;
-	RtlCopyMemory(flowContextLocal->processPath, inMetaValues->processPath->data, inMetaValues->processPath->size);
+	flowContextLocal->processPathSize = callout_copyProcessPath(
+		flowContextLocal->processPath, sizeof(flowContextLocal->processPath), inMetaValues);
 
 	establishedctx_pushflowestablishedctx(flowContextLocal, sizeof(NF_CALLOUT_FLOWESTABLISHED_INFO));
 
@@ -204,7 +235,7 @@ Exit:
 	classifyOut->actionType = FWP_ACTION_PERMIT;
 	if (filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)
 	{
-		classifyOut->flags &= ~FWPS_RIGHT_ACTION_WRITE;
+		classifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
 	}
 }
 
@@ -233,7 +264,7 @@ VOID helper_callout_classFn_UDPflowEstablished(
 		classifyOut->actionType = FWP_ACTION_PERMIT;
 		if (filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)
 		{
-			classifyOut->flags &= ~FWPS_RIGHT_ACTION_WRITE;
+			classifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
 		}
 		return;
 	}
@@ -407,8 +438,8 @@ VOID helper_callout_classFn_UDPflowEstablished(
 	}
 
 	flowContextLocal->processId = inMetaValues->processId;
-	flowContextLocal->processPathSize = inMetaValues->processPath->size;
-	RtlCopyMemory(flowContextLocal->processPath, inMetaValues->processPath->data, inMetaValues->processPath->size);
+	flowContextLocal->processPathSize = callout_copyProcessPath(
+		flowContextLocal->processPath, sizeof(flowContextLocal->processPath), inMetaValues);
 
 	establishedctx_pushflowestablishedctx(flowContextLocal, sizeof(NF_CALLOUT_FLOWESTABLISHED_INFO));
 
@@ -424,7 +455,7 @@ Exit:
 	classifyOut->actionType = FWP_ACTION_PERMIT;
 	if (filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)
 	{
-		classifyOut->flags &= ~FWPS_RIGHT_ACTION_WRITE;
+		classifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
 	}
 }
 
@@ -828,10 +859,8 @@ VOID helper_callout_classFn_connectredirect(
 	*	保存IP端口和进程数据
 	*/
 	pTcpCtx->processId = inMetaValues->processId;
-	if (inMetaValues->processPath && inMetaValues->processPath->size) {
-		pTcpCtx->processPathSize = inMetaValues->processPath->size;
-		RtlCopyMemory(pTcpCtx->processPath, inMetaValues->processPath->data, inMetaValues->processPath->size);
-	}
+	pTcpCtx->processPathSize = callout_copyProcessPath(
+		pTcpCtx->processPath, sizeof(pTcpCtx->processPath), inMetaValues);
 
 	/*
 	* 保存重注所需要的数据
@@ -1312,7 +1341,7 @@ VOID helper_callout_classFn_udpCallout(
 		{
 			classifyOut->actionType = FWP_ACTION_BLOCK;
 			classifyOut->flags |= FWPS_CLASSIFY_OUT_FLAG_ABSORB;
-			classifyOut->rights ^= FWPS_RIGHT_ACTION_WRITE;
+			classifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
 		}
 
 		break;

@@ -97,6 +97,11 @@ NTSTATUS Wmi_Init()
 
 void Wmi_Free(void)
 {
+	if (g_smbioshandobj)
+	{
+		ObDereferenceObject(g_smbioshandobj);
+		g_smbioshandobj = NULL;
+	}
 	Wmi_Clean();
 	ExDeleteNPagedLookasideList(&g_wmilist);
 }

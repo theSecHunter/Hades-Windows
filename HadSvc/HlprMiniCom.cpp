@@ -16,7 +16,7 @@
 
 static HANDLE g_hPort = nullptr;
 static HANDLE g_comPletion = nullptr;
-static BOOL   g_InitPortStatus = FALSE;
+static std::atomic<bool> g_InitPortStatus{ false };
 static constexpr size_t HADES_MINIPORT_PENDING_COUNT = 4;
 
 #define HADES_READ_BUFFER_SIZE  4096 
@@ -41,7 +41,11 @@ static std::array<std::shared_ptr<COMMAND_MESSAGE>, HADES_MINIPORT_PENDING_COUNT
 static void ResetPendingMiniPortMessages()
 {
 	for (auto& message : g_pendingMessages)
+	{
+		if (message && message->Overlapped.hEvent)
+			CloseHandle(message->Overlapped.hEvent);
 		message.reset();
+	}
 }
 
 // Reply
@@ -69,12 +73,44 @@ HlprMiniPortIpc::HlprMiniPortIpc()
 	// 线程回调都是静态全局/这里不单独写Init函数了
 	// 如果访问成员变量这里封装成函数调用，别在构造起线程
 	DWORD threadid = 0;
-	CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)ThreadMiniPortConnectNotify, this, 0, &threadid);
-	CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)ThreadMiniPortGetMsgNotify, this, 0, &threadid);
+	m_stopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (!m_stopEvent)
+		return;
+	m_connectThread = CreateThread(NULL, 0, ThreadMiniPortConnectNotify, this, 0, &threadid);
+	m_receiveThread = CreateThread(NULL, 0, ThreadMiniPortGetMsgNotify, this, 0, &threadid);
+	if (!m_connectThread || !m_receiveThread)
+	{
+		m_stopping = true;
+		SetEvent(m_stopEvent);
+	}
 }
 HlprMiniPortIpc::~HlprMiniPortIpc()
 {
+	m_stopping = true;
+	if (m_stopEvent) SetEvent(m_stopEvent);
+	if (m_connectThread)
+	{
+		WaitForSingleObject(m_connectThread, INFINITE);
+		CloseHandle(m_connectThread);
+	}
 	g_InitPortStatus = false;
+	if (g_hPort) CancelIoEx(g_hPort, nullptr);
+	if (g_comPletion) PostQueuedCompletionStatus(g_comPletion, 0, NOTIFICATION_KEY, nullptr);
+	if (m_receiveThread)
+	{
+		WaitForSingleObject(m_receiveThread, INFINITE);
+		CloseHandle(m_receiveThread);
+	}
+	if (g_hPort)
+	{
+		CancelIoEx(g_hPort, nullptr);
+		for (const auto& message : g_pendingMessages)
+		{
+			DWORD transferred = 0;
+			if (message)
+				GetOverlappedResult(g_hPort, &message->Overlapped, &transferred, TRUE);
+		}
+	}
 	if (g_hPort)
 		CloseHandle(g_hPort);
 	if (g_comPletion)
@@ -82,6 +118,7 @@ HlprMiniPortIpc::~HlprMiniPortIpc()
 	g_hPort = nullptr;
 	g_comPletion = nullptr;
 	ResetPendingMiniPortMessages();
+	if (m_stopEvent) CloseHandle(m_stopEvent);
 }
 
 bool HlprMiniPortIpc::SetRuleProcess(PVOID64 rulebuffer, unsigned int buflen, unsigned int processnamelen) {
@@ -120,6 +157,8 @@ void HlprMiniPortIpc::StartMiniPortWaitConnectWork()
 	g_comPletion = nullptr;
 
 	do {
+		if (m_stopping)
+			return;
 		Status = FilterConnectCommunicationPort(
 			L"\\HadesEventFltPort",
 			0,
@@ -150,6 +189,12 @@ void HlprMiniPortIpc::StartMiniPortWaitConnectWork()
 					break;
 
 				RtlSecureZeroMemory(pCommandMsg.get(), sizeof(COMMAND_MESSAGE));
+				pCommandMsg->Overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+				if (!pCommandMsg->Overlapped.hEvent)
+				{
+					g_pendingMessages[idx].reset();
+					break;
+				}
 				Status = FilterGetMessage(
 					g_hPort,
 					&pCommandMsg->MessageHeader,
@@ -160,6 +205,7 @@ void HlprMiniPortIpc::StartMiniPortWaitConnectWork()
 				// Pending状态成功
 				if (Status != HRESULT_FROM_WIN32(ERROR_IO_PENDING))
 				{
+					CloseHandle(pCommandMsg->Overlapped.hEvent);
 					g_pendingMessages[idx].reset();
 					break;
 				}
@@ -181,8 +227,8 @@ void HlprMiniPortIpc::StartMiniPortWaitConnectWork()
 			break;
 		}
 		else
-			Sleep(2000);
-	} while (TRUE);
+			WaitForSingleObject(m_stopEvent, 2000);
+	} while (!m_stopping);
 }
 void HlprMiniPortIpc::GetMsgNotifyWork()
 {
@@ -198,15 +244,19 @@ void HlprMiniPortIpc::GetMsgNotifyWork()
 
 	// Waiting Connect Driver MiniPort_Server - Modify EventWaiting
 	do {
+		if (m_stopping)
+			return;
 		if (g_InitPortStatus && (nullptr != g_hPort) && (nullptr != g_comPletion))
 			break;
 		else
-			Sleep(2000);
+			WaitForSingleObject(m_stopEvent, 2000);
 	} while (1);
 
 	// Recv While Driver Send to Client Msg_Handler
 	DWORD error_code = 0;
 	do {
+		if (m_stopping)
+			break;
 		if (g_comPletion)
 			nRet = GetQueuedCompletionStatus(g_comPletion, &outSize, &key, &pOvlp, INFINITE);
 		else
@@ -262,14 +312,17 @@ void HlprMiniPortIpc::GetMsgNotifyWork()
 		result = FilterReplyMessage(
 			g_hPort,
 			(PFILTER_REPLY_HEADER)&replyMessage,
-			sizeof(replyMessage)
+			FIELD_OFFSET(REPLY_MESSAGE, Reply) + sizeof(replyMessage.Reply)
 		);
 		if (FAILED(result))
 		{
 			OutputDebugString(L"[HadesSvc] FilterReplyMessage sysmondriver miniPort Error");
-			break;
+			// An expired reply must not stop receiving subsequent driver messages.
 		}
+		HANDLE completedEvent = message->Overlapped.hEvent;
 		memset(&message->Overlapped, 0, sizeof(OVERLAPPED));
+		message->Overlapped.hEvent = completedEvent;
+		ResetEvent(completedEvent);
 		result = FilterGetMessage(
 			g_hPort,
 			&message->MessageHeader,
@@ -286,5 +339,5 @@ void HlprMiniPortIpc::GetMsgNotifyWork()
 #pragma warning(disable:4127)
 	} while (TRUE);
 #pragma warning(pop)
-
+	g_InitPortStatus = false;
 }

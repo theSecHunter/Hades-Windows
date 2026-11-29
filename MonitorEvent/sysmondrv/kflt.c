@@ -55,7 +55,6 @@ NTSTATUS FsFltPortInitialize()
 	status = FltBuildDefaultSecurityDescriptor(&sd, FLT_PORT_ALL_ACCESS);
 	if (NT_SUCCESS(status)) 
 	{
-		RtlSetDaclSecurityDescriptor(sd, TRUE, NULL, FALSE);
 		RtlInitUnicodeString(&EventPortName, L"\\HadesEventFltPort");
 		InitializeObjectAttributes(
 			&oa,
@@ -85,7 +84,7 @@ NTSTATUS FsFltPortSendMessage(PVOID SenderBuffer, ULONG SenderBufferLength, PVOI
 {
 	if (g_FltServerPortEvnet && g_FltClientPortEvnetPort)
 	{
-		static LARGE_INTEGER liTimeOut;
+		LARGE_INTEGER liTimeOut;
 		liTimeOut.QuadPart = -30 * 1000000;
 		const NTSTATUS nRet = FltSendMessage(g_FltServerPortEvnet, &g_FltClientPortEvnetPort, SenderBuffer, SenderBufferLength, ReplyBuffer, ReplyLength, &liTimeOut);
 		if ((STATUS_PORT_DISCONNECTED == nRet) && g_FltServerPortEvnet)
@@ -93,8 +92,9 @@ NTSTATUS FsFltPortSendMessage(PVOID SenderBuffer, ULONG SenderBufferLength, PVOI
 			FltCloseClientPort(g_FltServerPortEvnet, &g_FltClientPortEvnetPort);
 			g_FltClientPortEvnetPort = NULL;
 		}
+		return nRet;
 	}
-	return STATUS_UNSUCCESSFUL;
+	return STATUS_PORT_DISCONNECTED;
 }
 
 // Asynchronous
@@ -109,6 +109,8 @@ void FsFltPortClose()
 		FltCloseCommunicationPort(g_FltServerPortEvnetPort);
 		g_FltServerPortEvnetPort = NULL;
 	}
+	if (g_FltServerPortEvnet && g_FltClientPortEvnetPort)
+		FltCloseClientPort(g_FltServerPortEvnet, &g_FltClientPortEvnetPort);
 }
 
 void FsFltPortDelete()

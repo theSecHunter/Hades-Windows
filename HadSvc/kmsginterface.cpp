@@ -1,6 +1,7 @@
 ﻿#include "msgassist.h"
 #include "kmsginterface.h"
 #include "kinterface.h"
+#include <atomic>
 
 #include <ProcessRuleAssist.h>
 #include <RegisterRuleAssist.h>
@@ -19,7 +20,7 @@ using json_t = nlohmann::json;
 
 static DevctrlIoct          g_kernel_Ioct;
 
-static bool                 g_exit = false;
+static std::atomic<bool>    g_exit{ false };
 const char devSyLinkName[] = "\\??\\Sysmondrv_hades";
 
 static std::queue<UPubNode*>    g_RecvDataQueue;
@@ -168,6 +169,7 @@ void kMsgInterface::kMsgNotifyRouteDataHandlerEx()
             }
             if (!pubNode)
                 continue;
+            std::unique_ptr<char[]> nodeBuffer(reinterpret_cast<char*>(pubNode));
 
             j.clear();
             tmpstr.clear();
@@ -357,7 +359,7 @@ void kMsgInterface::kMsgNotifyRouteDataHandlerEx()
             // 注: Topic 释放 Pub的数据指针
             if (pubNode)
             {
-                delete[] pubNode;
+                nodeBuffer.reset();
                 pubNode = nullptr;
             }
 
@@ -411,7 +413,10 @@ void kMsgInterface::kMsg_taskPopNotifyRoutineLoop()
                 break;
 
             if (g_exit)
+            {
+                SetEvent(g_kjobAvailableEvent);
                 break;
+            }
 
             kMsgNotifyRouteDataHandlerEx();
 
@@ -1091,7 +1096,7 @@ void kMsgInterface::kMsg_Free()
     for (size_t idx = 0; idx < m_topicthread.size(); ++idx)
     {
         SetEvent(g_kjobAvailableEvent);
-        WaitForSingleObject(m_topicthread[idx], 1000);
+        WaitForSingleObject(m_topicthread[idx], INFINITE);
         CloseHandle(m_topicthread[idx]);
     }
 
@@ -1110,7 +1115,7 @@ void kMsgInterface::kMsg_Free()
         g_RecvDataQueue.pop();
         if (pKerTaskData)
         {
-            delete[] pKerTaskData;
+            delete[] reinterpret_cast<char*>(pKerTaskData);
             pKerTaskData = nullptr;
         }
     }

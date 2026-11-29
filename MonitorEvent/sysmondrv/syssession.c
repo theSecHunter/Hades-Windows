@@ -110,7 +110,7 @@ NTSTATUS Session_Init(PDRIVER_OBJECT pDriverObject)
 
 	// See: Available in Windows 7 and later versions of the Windows operating system.
 	// Msdn: https://docs.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioregistercontainernotification
-	IoRegisterContainerNotification(
+	return IoRegisterContainerNotification(
 		IoSessionStateNotification,
 		(PIO_CONTAINER_NOTIFICATION_FUNCTION)Pio_NotifySession,
 		&IoSessionNotify,
@@ -118,18 +118,17 @@ NTSTATUS Session_Init(PDRIVER_OBJECT pDriverObject)
 		&g_handleobj
 	);
 
-	return STATUS_SUCCESS;
 }
 
 void Session_Free(void)
 {
-	Session_Clean();
-	ExDeleteNPagedLookasideList(&g_sessionlist);
 	if (g_handleobj)
 	{
 		IoUnregisterContainerNotification(g_handleobj);
 		g_handleobj = NULL;
 	}
+	Session_Clean();
+	ExDeleteNPagedLookasideList(&g_sessionlist);
 }
 
 void Session_Clean(void)

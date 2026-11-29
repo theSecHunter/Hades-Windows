@@ -1328,33 +1328,31 @@ VOID devctrl_clean()
 	// clearn pennding read
 	PIRP                irp = NULL;
 	PLIST_ENTRY         pIrpEntry;
+	LIST_ENTRY          completionList;
+	InitializeListHead(&completionList);
 	sl_lock(&g_sIolock, &lh);
-	if (IsListEmpty(&g_pendedIoRequests))
-	{
-		sl_unlock(&lh);
-		return;
-	}
 	pIrpEntry = g_pendedIoRequests.Flink;
 	while (pIrpEntry != &g_pendedIoRequests)
 	{
 		irp = CONTAINING_RECORD(pIrpEntry, IRP, Tail.Overlay.ListEntry);
+		pIrpEntry = pIrpEntry->Flink;
 
 		if (IoSetCancelRoutine(irp, NULL))
 		{
 			// ÒÆ³ý
-			RemoveEntryList(pIrpEntry);
-			irp->IoStatus.Information = 0;
-			irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-			IoCompleteRequest(irp, IO_NO_INCREMENT);
-			return;
-			break;
-		}
-		else
-		{
-			pIrpEntry = pIrpEntry->Flink;
+			RemoveEntryList(&irp->Tail.Overlay.ListEntry);
+			InsertTailList(&completionList, &irp->Tail.Overlay.ListEntry);
 		}
 	}
 	sl_unlock(&lh);
+	while (!IsListEmpty(&completionList))
+	{
+		pIrpEntry = RemoveHeadList(&completionList);
+		irp = CONTAINING_RECORD(pIrpEntry, IRP, Tail.Overlay.ListEntry);
+		irp->IoStatus.Information = 0;
+		irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+		IoCompleteRequest(irp, IO_NO_INCREMENT);
+	}
 }
 VOID devctrl_free()
 {

@@ -14,6 +14,7 @@ NPAGED_LOOKASIDE_LIST			g_threadlist;
 static KSPIN_LOCK               g_threadlock = 0;
 
 static THREADDATA				g_threadQueryhead;
+static BOOLEAN g_threadCallbackRegistered = FALSE;
 
 static WinVer					g_thrOsver = 0;
 
@@ -170,7 +171,6 @@ VOID Process_NotifyThread(
 	// Create: delete (FLASE)
 	KLOCK_QUEUE_HANDLE lh;
 	PTHREADBUFFER threadbuf = NULL;
-	BOOLEAN bIsInject = FALSE;
 
 	// See: https://github.com/zodiacon/RemoteThreadDetection
 	//int remote = PsGetCurrentProcessId() != ProcessId
@@ -190,7 +190,7 @@ VOID Process_NotifyThread(
 			QueryPathStatus = TRUE;
 		if (QueryPathStatus && rThrInject_IsIpsProcessNameInList(path))
 		{
-			UCHAR* SrcPsName = NULL, DstPsName = NULL;
+			UCHAR* SrcPsName = NULL, *DstPsName = NULL;
 			const PEPROCESS pSrc = PsGetCurrentProcess();
 			PEPROCESS pDst = NULL;
 			PsLookupProcessByProcessId(ProcessId, &pDst);
@@ -199,14 +199,10 @@ VOID Process_NotifyThread(
 			{
 				SrcPsName = PsGetProcessImageFileName(pSrc);
 				DstPsName = PsGetProcessImageFileName(pDst);
-				ObDereferenceObject(pDst);
 				DebugPrint("Find CraeteRemoteThread SrcPid: %08X %s DestPid: %08X %s\n", CurrentProcId, SrcPsName, ProcessId, DstPsName);
-				// Report
-				
-				// Remote Inject Process Report
-				devctrl_pushinfo(NF_INJECT_INFO);
-				bIsInject = TRUE;
 			}
+			if (pDst)
+				ObDereferenceObject(pDst);
 		}
 		if (g_thr_ips_monitor)
 		{
@@ -242,9 +238,6 @@ VOID Process_NotifyThread(
 			//if (pEth)
 			//	ObDereferenceObject(pEth);
 		}
-		// 上报注入事件 - 非线程事件
-		if (bIsInject)
-			return;
 	}
 	if (!g_thr_monitor)
 		return;
@@ -275,6 +268,7 @@ VOID Process_NotifyThread(
 
 NTSTATUS Thread_Init()
 {
+	rThrInject_IpsInit();
 	sl_init(&g_thr_monitorlock);
 	sl_init(&g_thr_ips_monitorlock);
 
@@ -294,8 +288,9 @@ NTSTATUS Thread_Init()
 
 	// See: SAvailable starting with Windows 2000.
 	// Msdn: https://docs.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreatethreadnotifyroutine
-	PsSetCreateThreadNotifyRoutine(Process_NotifyThread);
-	return STATUS_SUCCESS;
+	NTSTATUS status = PsSetCreateThreadNotifyRoutine(Process_NotifyThread);
+	g_threadCallbackRegistered = NT_SUCCESS(status);
+	return status;
 }
 
 void Thread_Clean()
@@ -334,9 +329,13 @@ void Thread_Clean()
 
 void Thread_Free()
 {
+	if (g_threadCallbackRegistered)
+	{
+		PsRemoveCreateThreadNotifyRoutine(Process_NotifyThread);
+		g_threadCallbackRegistered = FALSE;
+	}
 	Thread_Clean();
 	ExDeleteNPagedLookasideList(&g_threadlist);
-	PsRemoveCreateThreadNotifyRoutine(Process_NotifyThread);
 }
 
 void Thread_SetMonitor(BOOLEAN code)

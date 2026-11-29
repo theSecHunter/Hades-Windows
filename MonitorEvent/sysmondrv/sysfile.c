@@ -135,15 +135,18 @@ NTSTATUS File_Init(PDRIVER_OBJECT pDriverObject)
 	// See: Available starting with Windows Vista with Service Pack 1 (SP1) and Windows Server 2008.
 	// Msdn: https://docs.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obregistercallbacks
 	NTSTATUS status = ObRegisterCallbacks(&obReg, &g_handleobj);
-	return STATUS_SUCCESS;
+	return status;
 }
 
 void File_Free(void)
 {
+	if (g_handleobj)
+	{
+		ObUnRegisterCallbacks(g_handleobj);
+		g_handleobj = NULL;
+	}
 	File_Clean();
 	ExDeleteNPagedLookasideList(&g_filelist);
-	if (g_handleobj)
-		ObUnRegisterCallbacks(g_handleobj);
 }
 
 void File_Clean(void)

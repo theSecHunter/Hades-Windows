@@ -19,6 +19,8 @@ static  ERESOURCE				g_resourcelock;
 static	REGISTERDATA			g_regdata;
 
 static 	LARGE_INTEGER			g_plareg;
+static BOOLEAN g_registerCallbackRegistered = FALSE;
+static BOOLEAN g_registerResourceInitialized = FALSE;
 static	UNICODE_STRING			g_regstring;
 
 static NTSTATUS Process_NotifyRegister(
@@ -238,7 +240,7 @@ static NTSTATUS Process_NotifyRegister(
 	if (g_reg_ips_monitorprocess && bProcFlt)
 	{
 		ExAcquireResourceExclusiveLite(&g_resourcelock, TRUE);
-		const int replaybuflen = sizeof(HADES_REPLY);
+		ULONG replaybuflen = sizeof(HADES_REPLY);
 		const int sendbuflen = sizeof(HADES_NOTIFICATION);
 		HADES_NOTIFICATION* const pNotification = (PHADES_NOTIFICATION)VerifierExAllocatePoolTag(sendbuflen, 'IPSR');
 		if (pNotification)
@@ -246,10 +248,11 @@ static NTSTATUS Process_NotifyRegister(
 			RtlZeroMemory(pNotification, sendbuflen);
 			pNotification->CommandId = 2; // MINIPORT_IPS_REGISTER
 			RtlCopyMemory(&pNotification->Contents, &registerinfo, sizeof(REGISTERINFO));
-			NTSTATUS nSendRet = FsFltPortSendMessage(pNotification, sendbuflen, pNotification, &replaybuflen);
-			const DWORD  ReSafeToOpen = ((PHADES_REPLY)pNotification)->SafeToOpen;
+			HADES_REPLY reply = { 0 };
+			NTSTATUS nSendRet = FsFltPortSendMessage(pNotification, sendbuflen, &reply, &replaybuflen);
+			const DWORD ReSafeToOpen = reply.SafeToOpen;
 			// À¹½Ø
-			if (1 == ReSafeToOpen)
+			if (nSendRet == STATUS_SUCCESS && replaybuflen == sizeof(reply) && 1 == ReSafeToOpen)
 				status = STATUS_ACCESS_DENIED;
 			if (pNotification)
 				ExFreePoolWithTag(pNotification, 'IPSR');
@@ -257,7 +260,7 @@ static NTSTATUS Process_NotifyRegister(
 		ExReleaseResourceLite(&g_resourcelock);
 	}
 	if (FALSE == g_reg_monitorprocess)
-		return STATUS_SUCCESS;
+		return status;
 
 	KLOCK_QUEUE_HANDLE lh;
 	REGISTERBUFFER* regbuf = (REGISTERBUFFER*)Register_PacketAllocate(sizeof(REGISTERINFO));
@@ -280,7 +283,6 @@ NTSTATUS Register_Init(PDRIVER_OBJECT pDriverObject)
 	sl_init(&g_registelock);
 	sl_init(&g_reg_monitorlock);
 	sl_init(&g_reg_ips_monitorlock);
-	ExInitializeResource(&g_resourcelock);
 
 	sl_init(&g_regdata.register_lock);
 	InitializeListHead(&g_regdata.register_pending);
@@ -298,10 +300,14 @@ NTSTATUS Register_Init(PDRIVER_OBJECT pDriverObject)
 	);
 
 	RtlInitUnicodeString(&g_regstring, L"140831");
+	NTSTATUS status = ExInitializeResourceLite(&g_resourcelock);
+	if (!NT_SUCCESS(status))
+		return status;
+	g_registerResourceInitialized = TRUE;
 	
 	// See: Available starting with Windows Vista.
 	// Msdn: https://docs.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-cmregistercallbackex
-	CmRegisterCallbackEx(
+	status = CmRegisterCallbackEx(
 		Process_NotifyRegister,
 		&g_regstring,
 		pDriverObject,
@@ -309,17 +315,21 @@ NTSTATUS Register_Init(PDRIVER_OBJECT pDriverObject)
 		&g_plareg,
 		NULL
 	);
-	return STATUS_SUCCESS;
+	g_registerCallbackRegistered = NT_SUCCESS(status);
+	return status;
 }
 void Register_Free(void)
 {
-	Register_Clean();
-	ExDeleteNPagedLookasideList(&g_registerlist);
-	ExDeleteResourceLite(&g_resourcelock);
-	if (g_plareg.QuadPart > 0)
+	if (g_registerCallbackRegistered)
 	{
 		CmUnRegisterCallback(g_plareg);
+		g_registerCallbackRegistered = FALSE;
 	}
+	Register_Clean();
+	ExDeleteNPagedLookasideList(&g_registerlist);
+	if (g_registerResourceInitialized)
+		ExDeleteResourceLite(&g_resourcelock);
+	g_registerResourceInitialized = FALSE;
 }
 void Register_Clean(void)
 {

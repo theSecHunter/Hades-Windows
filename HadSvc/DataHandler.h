@@ -15,6 +15,7 @@ public:
 
 	bool ThreadPool_Init();
 	bool ThreadPool_Free();
+	void StopTasks();
 
 	// Recv PipCommand
 	void OnPipMessageNotify(const std::shared_ptr<uint8_t>& data, size_t size);

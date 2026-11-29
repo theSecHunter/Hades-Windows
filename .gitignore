@@ -21,5 +21,7 @@ MonitorEvent/sysmondrvlib/Release
 MonitorEvent/sysmonuserlib/Debug
 MonitorEvent/sysmonuserlib/Release
 MonitorEvent/sysmonuserlib/x64
+MonitorEvent/sysmonuserlib/SysMonUserlib/
 HadesSdk/asio
 HadSvc/x64
+UnitTest/x64/

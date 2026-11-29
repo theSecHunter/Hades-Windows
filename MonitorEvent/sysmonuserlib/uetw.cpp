@@ -4,6 +4,7 @@
 #include <WS2tcpip.h>
 #include <Windows.h>
 #include <memory>
+#include <atomic>
 #include <Psapi.h>
 #include <tdh.h>
 #include <in6addr.h>
@@ -27,17 +28,20 @@
 using namespace std;
 
 // Etw Event Manage Session - Guid - tracconfig
-typedef struct _TracGuidNode
+struct EtwTraceSession
 {
-    DWORD                        event_tracid;
-    EVENT_TRACE_PROPERTIES*      bufconfig;
-}TracGuidNode, * PTracGuidNode;
+    EVENT_TRACE_PROPERTIES properties = {};
+    wchar_t name[128] = {};
+    TRACEHANDLE session = 0;
+    TRACEHANDLE consumer = INVALID_PROCESSTRACE_HANDLE;
+    HANDLE thread = nullptr;
+    UEtw* owner = nullptr;
+    std::atomic<bool> stopping{ true };
+};
 
-// mutex
-static std::mutex                       g_ms;
-static map<TRACEHANDLE, TracGuidNode>   g_tracMap;
-static std::mutex                       g_th;
-static vector<HANDLE>                   g_thrhandle;
+static std::mutex g_traceLifecycle;
+static EtwTraceSession g_kernelTrace;
+static EtwTraceSession g_dnsTrace;
 
 // Process Event_Notify
 static std::function<void(const PROCESSINFO&)> g_OnProcessNotify = nullptr;
@@ -45,18 +49,6 @@ static std::function<void(const PROCESSINFO&)> g_OnProcessNotify = nullptr;
 // [Guid File Logger] Event File Logger
 static const wchar_t SESSION_NAME_FILE[] = L"HadesEtwTrace";
 // [可选头部] + [EVENT_TRACE_PROPERTIES] + [会话名称] + [文件路径]
-typedef struct _TraceConfig {
-    BYTE header[8];
-    EVENT_TRACE_PROPERTIES trace_propertise;
-    wchar_t name_file_buffer[0x400];
-
-    _TraceConfig() {
-        RtlSecureZeroMemory(header, sizeof(BYTE) * 8);
-        RtlSecureZeroMemory(&trace_propertise, sizeof(EVENT_TRACE_PROPERTIES));
-        RtlSecureZeroMemory(name_file_buffer, sizeof(wchar_t) * 0x400);
-    }
-}TraceConfig, *pTraceConfig;
-static TraceConfig g_pTraceConfig;
 
 // Write Read Offset Filter
 static std::mutex g_FileReadLock;
@@ -72,8 +64,6 @@ static std::map<UINT64, UINT64> g_etwFileDirEnumFilter;
 static std::queue<UPubNode*>* g_EtwQueue_Ptr = nullptr;
 static std::mutex* g_EtwQueueCs_Ptr = nullptr;
 static HANDLE                         g_JobQueue_Event = nullptr;
-static bool                           g_EtwEventExit = false;
-static TRACEHANDLE                    g_ProcessTracehandle = 0;
 static void PushEtwQueueOrFree(UPubNode*& node)
 {
     if (!node)
@@ -768,7 +758,8 @@ void WINAPI DispatchLogEventCallback(PEVENT_RECORD rec)
     */
     try
     {
-        if (rec) {
+        if (rec && (!rec->UserContext ||
+            !static_cast<EtwTraceSession*>(rec->UserContext)->stopping)) {
             auto header = rec->EventHeader;
             if (IsEqualGUID(header.ProviderId, DnsClientWin7Guid) || \
                 IsEqualGUID(header.ProviderId, DnsClientGuid)) {
@@ -1674,13 +1665,9 @@ void WINAPI DispatchEventCallback(PEVENT_RECORD pEvent)
 {
     try
     {
-        if (g_EtwEventExit || (pEvent == nullptr))
-        {
-            if (g_ProcessTracehandle)
-                CloseTrace(g_ProcessTracehandle);
-            g_ProcessTracehandle = 0;
+        if (!pEvent || (pEvent->UserContext &&
+            static_cast<EtwTraceSession*>(pEvent->UserContext)->stopping))
             return;
-        }
 
         WCHAR sGuid[64] = { 0, };
         auto header = pEvent->EventHeader;
@@ -1725,7 +1712,6 @@ void WINAPI DispatchEventCallback(PEVENT_RECORD pEvent)
 
 UEtw::UEtw()
 {
-    g_EtwEventExit = false;
     g_EtwNetworkDataLens = sizeof(UPubNode) + sizeof(UEtwNetWork);
     g_EtwProcessDataLens = sizeof(UPubNode) + sizeof(UEtwProcessInfo);
     g_EtwThreadDataLens = sizeof(UPubNode) + sizeof(UEtwThreadInfo);
@@ -1735,7 +1721,10 @@ UEtw::UEtw()
 }
 UEtw::~UEtw()
 {
-    g_EtwEventExit = true;
+    uf_close();
+    std::lock_guard<std::mutex> lock(g_traceLifecycle);
+    if (g_kernelTrace.owner || g_dnsTrace.owner)
+        return;
 
     if (g_OnProcessNotify)
         g_OnProcessNotify = nullptr;
@@ -1751,353 +1740,225 @@ void UEtw::uf_setqueuelockptr(std::mutex& qptrcs) { g_EtwQueueCs_Ptr = &qptrcs; 
 void UEtw::uf_setqueueeventptr(HANDLE& eventptr) { g_JobQueue_Event = eventptr; }
 
 // [NT Kernel Logger] Session注册启动/跟踪/回调
-static DWORD WINAPI tracDispaththread(LPVOID param)
+static bool StopEtwSession(EtwTraceSession& trace, UEtw* owner)
 {
-    g_EtwEventExit = false;
-    EVENT_TRACE_LOGFILE trace;
-    memset(&trace, 0, sizeof(trace));
-    trace.LoggerName = const_cast<wchar_t*>(KERNEL_LOGGER_NAME);
-    trace.LogFileName = NULL;
-    trace.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-    trace.Context = NULL;
-    trace.IsKernelTrace = true;
-
-    // 缺陷：EventRecordCallback这种方式如果多个Event，处理单回不同的事件调触发很慢
-    // 速度(自测评估): ImageLoad & Process & Thread >= RegisterTab & FileIO >= Network 
-    trace.EventRecordCallback = DispatchEventCallback;
-
-    g_ProcessTracehandle = OpenTrace(&trace);
-    if (g_ProcessTracehandle == (TRACEHANDLE)INVALID_HANDLE_VALUE)
-        return 0;
-    OutputDebugString(L"[Etw Trace] KernelMod ProcessTrace Start");
-    ProcessTrace(&g_ProcessTracehandle, 1, 0, 0);
-    CloseTrace(g_ProcessTracehandle);
-    return 0;
+    if (trace.owner && trace.owner != owner)
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    trace.stopping = true;
+    ULONG status = ERROR_SUCCESS;
+    if (trace.session)
+    {
+        status = ControlTraceW(trace.session, nullptr, &trace.properties, EVENT_TRACE_CONTROL_STOP);
+        if (status == ERROR_SUCCESS || status == ERROR_WMI_INSTANCE_NOT_FOUND)
+        {
+            trace.session = 0;
+            status = ERROR_SUCCESS;
+        }
+    }
+    if (trace.consumer != INVALID_PROCESSTRACE_HANDLE)
+    {
+        const ULONG closeStatus = CloseTrace(trace.consumer);
+        if (closeStatus != ERROR_SUCCESS && closeStatus != ERROR_CTX_CLOSE_PENDING &&
+            closeStatus != ERROR_INVALID_HANDLE)
+        {
+            SetLastError(closeStatus);
+            return false;
+        }
+    }
+    if (trace.thread)
+    {
+        WaitForSingleObject(trace.thread, INFINITE);
+        CloseHandle(trace.thread);
+        trace.thread = nullptr;
+    }
+    trace.consumer = INVALID_PROCESSTRACE_HANDLE;
+    if (!trace.session)
+        trace.owner = nullptr;
+    SetLastError(status);
+    return status == ERROR_SUCCESS;
 }
+
+static DWORD WINAPI TraceDispatchThread(LPVOID parameter)
+{
+    const auto trace = static_cast<EtwTraceSession*>(parameter);
+    TRACEHANDLE consumer = trace->consumer;
+    return ProcessTrace(&consumer, 1, nullptr, nullptr);
+}
+
+static bool StartEtwSession(EtwTraceSession& trace, UEtw* owner, ULONG flags,
+    PEVENT_RECORD_CALLBACK callback)
+{
+    if (trace.owner)
+    {
+        if (trace.owner != owner)
+        {
+            SetLastError(ERROR_ALREADY_EXISTS);
+            return false;
+        }
+        if (trace.session && trace.thread && WaitForSingleObject(trace.thread, 0) == WAIT_TIMEOUT)
+            return true;
+        if (!StopEtwSession(trace, owner))
+            return false;
+    }
+
+    ZeroMemory(&trace.properties, sizeof(trace.properties));
+    ZeroMemory(trace.name, sizeof(trace.name));
+    trace.properties.Wnode.BufferSize = FIELD_OFFSET(EtwTraceSession, session);
+    trace.properties.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    trace.properties.Wnode.ClientContext = 1;
+    trace.properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    trace.properties.LoggerNameOffset = FIELD_OFFSET(EtwTraceSession, name);
+    trace.properties.BufferSize = 64;
+    trace.properties.MinimumBuffers = 16;
+    trace.properties.MaximumBuffers = 128;
+    trace.properties.FlushTimer = 1;
+    trace.properties.EnableFlags = flags;
+
+    if (flags)
+    {
+        OSVERSIONINFOW version = {};
+        version.dwOSVersionInfoSize = sizeof(version);
+        using GetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+        const auto getVersion = reinterpret_cast<GetVersion>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+        if (!getVersion || getVersion(&version) != 0)
+        {
+            SetLastError(ERROR_NOT_SUPPORTED);
+            return false;
+        }
+        if (version.dwMajorVersion > 6 ||
+            (version.dwMajorVersion == 6 && version.dwMinorVersion >= 2))
+        {
+            trace.properties.LogFileMode |= EVENT_TRACE_SYSTEM_LOGGER_MODE;
+            wcscpy_s(trace.name, L"HadesEtwKernelTrace");
+        }
+        else
+        {
+            static const GUID kernelControlGuid =
+                { 0x9e814aad, 0x3204, 0x11d2, { 0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39 } };
+            trace.properties.Wnode.Guid = kernelControlGuid;
+            wcscpy_s(trace.name, KERNEL_LOGGER_NAMEW);
+        }
+    }
+    else
+        wcscpy_s(trace.name, SESSION_NAME_FILE);
+
+    if (!flags || (trace.properties.LogFileMode & EVENT_TRACE_SYSTEM_LOGGER_MODE))
+    {
+        const HRESULT guidStatus = CoCreateGuid(&trace.properties.Wnode.Guid);
+        if (FAILED(guidStatus))
+        {
+            SetLastError(static_cast<DWORD>(guidStatus));
+            return false;
+        }
+    }
+
+    TRACEHANDLE session = 0;
+    ULONG status = StartTraceW(&session, trace.name, &trace.properties);
+    if (status != ERROR_SUCCESS)
+    {
+        SetLastError(status);
+        return false;
+    }
+    trace.session = session;
+    trace.owner = owner;
+
+    if (!flags)
+    {
+        const ULONG legacyStatus = EnableTraceEx2(session, &DnsClientWin7Guid,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_VERBOSE, 0, 0, 0, nullptr);
+        const ULONG currentStatus = EnableTraceEx2(session, &DnsClientGuid,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_VERBOSE, 0, 0, 0, nullptr);
+        if (legacyStatus != ERROR_SUCCESS && currentStatus != ERROR_SUCCESS)
+        {
+            StopEtwSession(trace, owner);
+            SetLastError(currentStatus);
+            return false;
+        }
+    }
+
+    EVENT_TRACE_LOGFILEW logfile = {};
+    logfile.LoggerName = trace.name;
+    logfile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.EventRecordCallback = callback;
+    logfile.Context = &trace;
+    trace.consumer = OpenTraceW(&logfile);
+    if (trace.consumer == INVALID_PROCESSTRACE_HANDLE)
+        status = GetLastError();
+    else
+    {
+        trace.stopping = false;
+        trace.thread = CreateThread(nullptr, 0, TraceDispatchThread, &trace, 0, nullptr);
+        if (trace.thread)
+            return true;
+        status = GetLastError();
+    }
+    StopEtwSession(trace, owner);
+    SetLastError(status);
+    return false;
+}
+
 bool UEtw::uf_RegisterTrace(const int dwEnableFlags)
 {
-    OutputDebugString(L"[Etw Trace] KernelMod uf_RegisterTrace Entry");
-
-    ULONG status = 0;
-    TRACEHANDLE hSession;
-    uint32_t event_buffer = sizeof(EVENT_TRACE_PROPERTIES) + sizeof(KERNEL_LOGGER_NAME);
-    if (event_buffer <= 0)
-        return false;
-
-    EVENT_TRACE_PROPERTIES* m_traceconfig = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(new char[event_buffer]);
-    if (!m_traceconfig)
-        return false;
-
-    // 注册
-    //auto nret = SetTraceCallback(&FileIoGuid, FileTraceEventInfo);
-    RtlZeroMemory(m_traceconfig, event_buffer);
-    m_traceconfig->Wnode.BufferSize = event_buffer;
-    m_traceconfig->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-    // 记录事件的时钟 100ns
-    m_traceconfig->Wnode.ClientContext = 1;
-    // 使用 NT Kernel Logger + SystemTraceControlGuid {9e814aad-3204-11d2-9a82-006008a86939}
-    // See Msdn: https://docs.microsoft.com/en-us/windows/win32/etw/nt-kernel-logger-constants
-    GUID GSystem;
-    RtlSecureZeroMemory(&GSystem, sizeof(GSystem));
-    GSystem.Data1 = 0x9e814aad;
-    GSystem.Data2 = 0x3204;
-    GSystem.Data3 = 0x11d2;
-    GSystem.Data4[0] = 0x9a;   GSystem.Data4[1] = 0x82;   GSystem.Data4[2] = 0x00;   GSystem.Data4[3] = 0x60;
-    GSystem.Data4[4] = 0x08;   GSystem.Data4[5] = 0xa8;   GSystem.Data4[6] = 0x69;   GSystem.Data4[4] = 0x39;
-    m_traceconfig->Wnode.Guid = GSystem;
-    m_traceconfig->EnableFlags = dwEnableFlags;
-    m_traceconfig->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-    m_traceconfig->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-
-    EVENT_TRACE_PROPERTIES* temp_config = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(new char[event_buffer]);
-    memcpy(temp_config, m_traceconfig, event_buffer);
-
-    bool memflag = false;
-    TracGuidNode tracinfo = { 0, };
-    tracinfo.bufconfig = temp_config;
-    tracinfo.event_tracid = dwEnableFlags;
-
-    /// NT Kernel Logger
-    status = StartTrace((PTRACEHANDLE)&hSession, KERNEL_LOGGER_NAME, temp_config);
-    if (ERROR_SUCCESS != status)
-    {
-        /// 已经存在 Stop
-        if (ERROR_ALREADY_EXISTS == status)
-        {
-            status = ControlTrace(NULL, KERNEL_LOGGER_NAME, temp_config, EVENT_TRACE_CONTROL_STOP);
-            if (SUCCEEDED(status))
-            {
-                status = StartTrace(&hSession, KERNEL_LOGGER_NAME, m_traceconfig);
-                if (ERROR_SUCCESS != status)
-                {
-                    OutputDebugString((L"[Etw Trace] 启动EtwStartTrace失败 " + std::to_wstring(GetLastError())).c_str());
-                    return 0;
-                }
-                tracinfo.bufconfig = m_traceconfig;
-                tracinfo.event_tracid = dwEnableFlags;
-                memflag = true;
-            }
-            // 使用以后temp_config无效,使用m_traceconfig,释放
-            if (temp_config)
-            {
-                delete[] temp_config;
-                temp_config = nullptr;
-            }
-        }
-    }
-    // 没有使用m_traceconfig申请内存,释放
-    if (false == memflag)
-    {
-        if (m_traceconfig)
-        {
-            delete[] m_traceconfig;
-            m_traceconfig = nullptr;
-        }
-    }
-
-    {
-        std::unique_lock<std::mutex> lock(g_ms);
-        g_tracMap[hSession] = tracinfo;
-    }
-
-    {
-        std::unique_lock<std::mutex> lock(g_th);
-        DWORD ThreadID = 0;
-        HANDLE hThread = CreateThread(NULL, 0, tracDispaththread, (PVOID)dwEnableFlags, 0, &ThreadID);
-        g_thrhandle.emplace_back(hThread);
-    }
-
-    OutputDebugString(L"[Etw Trace] KernelMod Register TracGuid Success");
-    return true;
+    std::lock_guard<std::mutex> lock(g_traceLifecycle);
+    return StartEtwSession(g_kernelTrace, this, dwEnableFlags, DispatchEventCallback);
 }
 
-// [Guid File Logger] Session注册启动/跟踪/回调
-static DWORD WINAPI tracDispaththreadFile(LPVOID param)
-{
-    EVENT_TRACE_LOGFILE trace;
-    memset(&trace, 0, sizeof(trace));
-    trace.LoggerName = const_cast<LPWSTR>(SESSION_NAME_FILE);
-    trace.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-    trace.Context = NULL;
-    trace.EventRecordCallback = DispatchLogEventCallback;
-
-    g_ProcessTracehandle = OpenTrace(&trace);
-    if (g_ProcessTracehandle == (TRACEHANDLE)INVALID_HANDLE_VALUE)
-        return 0;
-    OutputDebugString(L"[Etw Trace] UserMod ProcessTrace Start.");
-    ProcessTrace(&g_ProcessTracehandle, 1, 0, 0);
-    CloseTrace(g_ProcessTracehandle);
-    OutputDebugString(L"[Etw Trace] UserMod ProcessTrace End.");
-    return 0;
-}
 bool UEtw::uf_RegisterTraceFile()
 {
-    OutputDebugString(L"[Etw Trace] UserMod uf_RegisterTraceFile");
-
-    static const GUID UserModGuid = { 0x6f16819e, 0x0432, 0xd211, { 0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39 } };
-    WCHAR m_LogEventPath[MAX_PATH * 2] = { 0 };
-    GetCurrentDirectoryW(MAX_PATH, m_LogEventPath);
-    wcscat_s(m_LogEventPath, L"\\HadesHidsWinEtwFile.etl");
-
-    RtlSecureZeroMemory(&g_pTraceConfig, sizeof(TraceConfig));
-    g_pTraceConfig.trace_propertise.Wnode.BufferSize = sizeof(TraceConfig) - 8;
-    g_pTraceConfig.trace_propertise.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-    g_pTraceConfig.trace_propertise.Wnode.Guid = UserModGuid;
-    // 记录事件的时钟 100ns
-    g_pTraceConfig.trace_propertise.Wnode.ClientContext = 1;
-    // See Msdn: https://docs.microsoft.com/en-us/windows/win32/etw/nt-kernel-logger-constants
-    g_pTraceConfig.trace_propertise.BufferSize = 64;        // 64kb
-    g_pTraceConfig.trace_propertise.FlushTimer = 1;
-    g_pTraceConfig.trace_propertise.MinimumBuffers = 16;
-    g_pTraceConfig.trace_propertise.MaximumBuffers = 128;
-    g_pTraceConfig.trace_propertise.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-    g_pTraceConfig.trace_propertise.MaximumFileSize = 1;    // 1MB
-    g_pTraceConfig.trace_propertise.LoggerNameOffset =
-        sizeof(EVENT_TRACE_PROPERTIES);
-    g_pTraceConfig.trace_propertise.LogFileNameOffset =
-        sizeof(EVENT_TRACE_PROPERTIES) +
-        (wcslen(SESSION_NAME_FILE) + 1) * sizeof(WCHAR);
-    wcscpy_s(g_pTraceConfig.name_file_buffer,
-        sizeof(g_pTraceConfig.name_file_buffer) / sizeof(WCHAR),
-        SESSION_NAME_FILE);
-    wcscpy_s(g_pTraceConfig.name_file_buffer + wcslen(SESSION_NAME_FILE) + 1,
-        (sizeof(g_pTraceConfig.name_file_buffer) / sizeof(WCHAR)) -
-        (wcslen(SESSION_NAME_FILE) + 1),
-        m_LogEventPath);
-
-    ULONG nStatus = 0;
-    nStatus = StartTrace((PTRACEHANDLE)&m_hFileSession, SESSION_NAME_FILE, (PEVENT_TRACE_PROPERTIES)(&g_pTraceConfig.trace_propertise));
-    do
-    {
-        if (ERROR_SUCCESS == nStatus)
-            break;
-        // 已运行
-        if (ERROR_ALREADY_EXISTS == nStatus)
-        {
-            // stoptrace || controltrace
-            StopTrace(m_hFileSession, SESSION_NAME_FILE, (PEVENT_TRACE_PROPERTIES)(&g_pTraceConfig.trace_propertise));
-            nStatus = ControlTrace(m_hFileSession, SESSION_NAME_FILE, (PEVENT_TRACE_PROPERTIES)(&g_pTraceConfig.trace_propertise), EVENT_TRACE_CONTROL_STOP);
-            if (SUCCEEDED(nStatus))
-            {
-                nStatus = StartTrace(&m_hFileSession, SESSION_NAME_FILE, (PEVENT_TRACE_PROPERTIES)(&g_pTraceConfig.trace_propertise));
-                if (ERROR_SUCCESS != nStatus)
-                {
-                    OutputDebugString((L"[Etw Trace] 启动EtwStartTrace失败 " + std::to_wstring(nStatus)).c_str());
-                    return 0;
-                }
-            }
-        }
-        else {
-            OutputDebugString((L"[Etw Trace] 启动EtwStartTrace失败  " + std::to_wstring(nStatus)).c_str());
-            return 0;
-        }
-    } while (false);
-
-
-    // Enable Trace
-    //EnableTraceEx2(m_hFileSession, &RegistryProviderGuid,
-    //    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    //    TRACE_LEVEL_VERBOSE, 0x14, 0, 0, nullptr);
-    //EnableTraceEx2(m_hFileSession, &FileProviderGuid,
-    //    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    //    TRACE_LEVEL_VERBOSE, 0x10, 0, 0, nullptr);
-    //EnableTraceEx2(m_hFileSession, &ProcessProviderGuid,
-    //    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    //    TRACE_LEVEL_VERBOSE, 0x10, 0, 0, nullptr);
-    EnableTraceEx2(m_hFileSession, &DnsClientWin7Guid,
-        EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-        TRACE_LEVEL_VERBOSE, 0, 0, 0, nullptr);
-    EnableTraceEx2(m_hFileSession, &DnsClientGuid,
-        EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-        TRACE_LEVEL_VERBOSE, 0, 0, 0, nullptr);
-
-    //初始化临界区
-    {
-        std::unique_lock<std::mutex> lock(g_th);
-        DWORD dwTid = 0;
-        HANDLE hThread = CreateThread(NULL, 0, tracDispaththreadFile, NULL, 0, &dwTid);
-        g_thrhandle.emplace_back(hThread);
-    }
-
-    OutputDebugString(L"[Etw Trace] UserMod Register TracGuid Success");
-    return true;
+    std::lock_guard<std::mutex> lock(g_traceLifecycle);
+    return StartEtwSession(g_dnsTrace, this, 0, DispatchLogEventCallback);
 }
 
-// [NT Kernel Logger]
 bool UEtw::uf_init()
 {
-    // EVENT_TRACE_FLAG_REGISTRY
-    OutputDebugString(L"[Etw Trace] KernelMod ETW Init.");
-    bool test = false;
-    if (!test && !uf_RegisterTrace(
-        EVENT_TRACE_FLAG_NETWORK_TCPIP | \
-        EVENT_TRACE_FLAG_PROCESS | \
-        EVENT_TRACE_FLAG_THREAD | \
-        EVENT_TRACE_FLAG_IMAGE_LOAD | \
-        EVENT_TRACE_FLAG_FILE_IO | EVENT_TRACE_FLAG_FILE_IO_INIT)) {
-        return 0;
-    }
-    else if (test)
-    {
-        // EVENT_TRACE_FLAG_SYSTEMCALL 需要映射地址和进程地址，关联PID
-        if (!uf_RegisterTrace(EVENT_TRACE_FLAG_SYSTEMCALL))
-            return 0;
-    }
-    return 1;
+    return uf_RegisterTrace(EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS |
+        EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_IMAGE_LOAD | EVENT_TRACE_FLAG_REGISTRY |
+        EVENT_TRACE_FLAG_FILE_IO | EVENT_TRACE_FLAG_FILE_IO_INIT);
 }
+
 bool UEtw::uf_close()
 {
-    if (g_EtwEventExit)
-        return false;
-    try
+    std::lock_guard<std::mutex> lock(g_traceLifecycle);
+    const bool kernelStopped = StopEtwSession(g_kernelTrace, this);
+    const DWORD kernelError = GetLastError();
+    const bool dnsStopped = StopEtwSession(g_dnsTrace, this);
+    if (kernelStopped)
     {
-        // 问题：ControlTrace停止后，ProcessTrace仍会阻塞，通过logman -ets query "NT Kernel Logger"查询是已经关闭状态
-        // 解决办法：ProcessTrace回调函数做退出标志位，从Event里面关闭ProcessTrace即可.
-        g_EtwEventExit = true;
-        // 停止Etw_Session
-        map<TRACEHANDLE, TracGuidNode>::iterator  iter;
-        for (iter = g_tracMap.begin(); iter != g_tracMap.end();)
-        {
-            if (iter->first && iter->second.bufconfig)
-            {
-                ControlTrace(iter->first, KERNEL_LOGGER_NAME, iter->second.bufconfig, EVENT_TRACE_CONTROL_STOP);
-                CloseTrace(iter->first);
-            }
-            else
-                ControlTrace(NULL, KERNEL_LOGGER_NAME, iter->second.bufconfig, EVENT_TRACE_CONTROL_STOP);
-
-            if (iter->second.bufconfig)
-            {
-                delete[] iter->second.bufconfig;
-                iter->second.bufconfig = NULL;
-            }
-
-            std::unique_lock<std::mutex> lock(g_ms);
-            g_tracMap.erase(iter++);
-        }
-
         g_etwFileReadFilter.clear();
         g_etwFileWriteilter.clear();
         g_etwFileDirEnumFilter.clear();
-
-        {
-            std::unique_lock<std::mutex> lock(g_th);
-            for (size_t i = 0; i < g_thrhandle.size(); ++i)
-            {
-                WaitForSingleObject(g_thrhandle[i], 1000);
-                CloseHandle(g_thrhandle[i]);
-            }
-            g_thrhandle.clear();
-        }
     }
-    catch (const std::exception&)
-    {
-    }
-    return true;
+    else
+        SetLastError(kernelError);
+    return kernelStopped && dnsStopped;
 }
 
-// [Guid File Logger]
 bool UEtw::uf_init(const bool flag)
 {
-    OutputDebugString(L"[Etw Trace] UserMod ETW Init.");
-    if (!uf_RegisterTraceFile())
-        return 0;
-    return 1;
+    return uf_RegisterTraceFile();
 }
+
 bool UEtw::uf_close(const bool flag)
 {
-    // stop etw session
-    StopTrace(m_hFileSession, SESSION_NAME_FILE, (PEVENT_TRACE_PROPERTIES)(&g_pTraceConfig.trace_propertise));
-    ControlTrace(m_hFileSession, SESSION_NAME_FILE, (PEVENT_TRACE_PROPERTIES)(&g_pTraceConfig.trace_propertise), EVENT_TRACE_CONTROL_STOP);
-    m_hFileSession = 0;
-
-    std::unique_lock<std::mutex> lock(g_th);
-    for (size_t i = 0; i < g_thrhandle.size(); ++i)
-    {
-        WaitForSingleObject(g_thrhandle[i], 1000);
-        CloseHandle(g_thrhandle[i]);
-    }
-    g_thrhandle.clear();
-    return true;
+    std::lock_guard<std::mutex> lock(g_traceLifecycle);
+    return StopEtwSession(g_dnsTrace, this);
 }
 
-// Setting Callback
-void UEtw::set_on_processMonitor(const std::function<void(const PROCESSINFO&)>& g_OnProcessNotifydata)
+void UEtw::set_on_processMonitor(const std::function<void(const PROCESSINFO&)>& on_processinfo_data)
 {
-    g_OnProcessNotify = g_OnProcessNotifydata;
+    g_OnProcessNotify = on_processinfo_data;
 }
 
-// [NT Kernel Logger] Setting Stu
 unsigned long UEtw::uf_setmonitor(unsigned __int64 hSession, PVOID64 m_traceconfig, const int ioct)
 {
-    ULONG nRet = 0;
-    if (hSession && m_traceconfig)
-        nRet = ControlTrace(hSession, KERNEL_LOGGER_NAME, (PEVENT_TRACE_PROPERTIES)m_traceconfig, ioct);
-
-    if (m_traceconfig)
-    {
-        delete[] m_traceconfig;
-        m_traceconfig = NULL;
-    }
-    return nRet;
+    std::lock_guard<std::mutex> lock(g_traceLifecycle);
+    if (!hSession || hSession != g_kernelTrace.session || g_kernelTrace.owner != this || !m_traceconfig)
+        return ERROR_INVALID_HANDLE;
+    if (ioct == EVENT_TRACE_CONTROL_STOP)
+        return StopEtwSession(g_kernelTrace, this) ? ERROR_SUCCESS : GetLastError();
+    return ControlTraceW(hSession, nullptr, static_cast<PEVENT_TRACE_PROPERTIES>(m_traceconfig), ioct);
 }

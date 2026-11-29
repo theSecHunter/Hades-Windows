@@ -30,12 +30,13 @@
 using json_t = nlohmann::json;
 
 #include <io.h>
+#include <atomic>
 
 // Topic主题队列指针1
 static std::mutex               g_RecvQueueCs;
 static std::queue<UPubNode*>    g_RecvQueueData;
 static HANDLE                   g_jobAvailableEvent;
-static bool                     g_exit = false;
+static std::atomic<bool>        g_exit{ false };
 // Topic主题队列指针1设置,对于Etw属于消费者
 inline void uMsgInterface::uMsg_SetTopicQueuePtr() { SingletonUEtw::instance()->uf_setqueuetaskptr(g_RecvQueueData); }
 inline void uMsgInterface::uMsg_SetTopicQueueLockPtr() { SingletonUEtw::instance()->uf_setqueuelockptr(g_RecvQueueCs); }
@@ -79,6 +80,7 @@ void uMsgInterface::uMsgEtwDataHandlerEx()
             }
             if (pEtwTaskData == nullptr)
                 continue;
+            std::unique_ptr<char[]> nodeBuffer(reinterpret_cast<char*>(pEtwTaskData));
 
             j.clear();
             sTmpString.clear();
@@ -180,7 +182,7 @@ void uMsgInterface::uMsgEtwDataHandlerEx()
                 j["win_etw_imageinfo_signatureLevel"] = to_string(pEtwProcMod->SignatureLevel);
                 j["win_etw_imageinfo_signatureType"] = to_string(pEtwProcMod->SignatureType);
                 j["win_etw_imageinfo_imageChecksum"] = to_string(pEtwProcMod->ImageChecksum);
-                j["win_etw_imageinfo_timeDateStamp"] = to_string(123);
+                j["win_etw_imageinfo_timeDateStamp"] = to_string(pEtwProcMod->TimeDateStamp);
                 j["win_etw_imageinfo_defaultBase"] = to_string(pEtwProcMod->DefaultBase);
                 Wchar_tToString(sTmpString, pEtwProcMod->FileName);
                 if (sTmpString.empty())
@@ -274,7 +276,7 @@ void uMsgInterface::uMsgEtwDataHandlerEx()
             // 注: Topic 释放 Pub的数据指针
             if (pEtwTaskData)
             {
-                delete[] pEtwTaskData;
+                nodeBuffer.reset();
                 pEtwTaskData = nullptr;
             }
 
@@ -333,7 +335,10 @@ void uMsgInterface::uMsg_taskPopEtwLoop()
                 break;
 
             if (g_exit)
+            {
+                SetEvent(g_jobAvailableEvent);
                 break;
+            }
 
             uMsgEtwDataHandlerEx();
 
@@ -416,7 +421,6 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
                 vec_task_string.emplace_back(j.dump());
             }
             OutputDebugString(L"[User] Process Enum Success");
-            std::cout << "[User] Process Enum Success" << std::endl;
         }
         break;
         case UF_PROCESS_PID_TREE:
@@ -466,7 +470,6 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
                 vec_task_string.emplace_back(j.dump());
             }
             OutputDebugString(L"[User] SystemAutoStartRun Enum Success");
-            std::cout << "[User] SystemAutoStartRun Enum Success" << std::endl;
         }
         break;
         case UF_SYSNET_INFO:
@@ -497,7 +500,6 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
                 vec_task_string.emplace_back(j.dump());
             }
             OutputDebugString(L"[User] EnumNetwork Enum Success");
-            std::cout << "[User] EnumNetwork Enum Success" << std::endl;
         }
         break;
         case UF_SYSSESSION_INFO:
@@ -536,7 +538,6 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
                 vec_task_string.emplace_back(j.dump());
             }
             OutputDebugString(L"[User] SysUser Enum Success");
-            std::cout << "[User] SysUser Enum Success" << std::endl;
         }
         break;
         case UF_SYSSERVICE_SOFTWARE_ID:
@@ -548,10 +549,10 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
             if (!pNode)
                 break;
 
-            j["win_user_softwareserver_flag"] = "1";
             for (i = 0; i < pNode->servicenumber; ++i)
             {
                 j.clear();
+                j["win_user_softwareserver_flag"] = "1";
                 tmpstr.clear();
                 Wchar_tToString(tmpstr, pNode->uSericeinfo[i].lpServiceName);
                 tmpstr = String_ToUtf8(tmpstr);
@@ -607,7 +608,6 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
                 vec_task_string.emplace_back(j.dump());
             }
             OutputDebugString(L"[User] Software_Server Enum Success");
-            std::cout << "[User] Software_Server Enum Success" << std::endl;
         }
         break;
         case UF_SYSFILE_ID:
@@ -646,7 +646,6 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
                 vec_task_string.emplace_back(j.dump());
             }
             OutputDebugString(L"[User] GetDirectoryFile Enum Success");
-            std::cout << "[User] GetDirectoryFile Enum Success" << std::endl;
         }
         break;
         case UF_FILE_INFO:
@@ -673,7 +672,8 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
             Wchar_tToString(tmpstr, fileinfo->dwFileAttributesHide);
             tmpstr = String_ToUtf8(tmpstr);
             j["win_user_fileinfo_dwFileAttributesHide"] = tmpstr.c_str();
-            j["win_user_fileinfo_md5"] = fileinfo->md5;
+            Wchar_tToString(tmpstr, fileinfo->md5);
+            j["win_user_fileinfo_md5"] = tmpstr;
             tmpstr.clear();
             Wchar_tToString(tmpstr, fileinfo->m_seFileSizeof);
             j["win_user_fileinfo_m_seFileSizeof"] = tmpstr.c_str();
@@ -689,7 +689,6 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
             j["win_user_fileinfo_seFileModify"] = tmpstr.c_str();
             vec_task_string.emplace_back(j.dump());
             OutputDebugString(L"[User] GetFIleInfo Success");
-            std::cout << "[User] GetFIleInfo Success" << std::endl;
         }
         break;
         case UF_ROOTKIT_ID:
@@ -712,14 +711,14 @@ void uMsgInterface::uMsg_taskPush(const int taskcode, const std::string& sData, 
 
 void uMsgInterface::uMsg_EtwInit()
 {
-    SingletonUEtw::instance()->uf_init();
-    SingletonUEtw::instance()->uf_init(true); // dns
-    etwStatus = true;
+    etwStatus = SingletonUEtw::instance()->uf_init();
+    if (etwStatus)
+        SingletonUEtw::instance()->uf_init(true);
 }
 void uMsgInterface::uMsg_EtwClose()
 {
-    SingletonUEtw::instance()->uf_close();
-    etwStatus = false;
+    if (SingletonUEtw::instance()->uf_close())
+        etwStatus = false;
 }
 bool uMsgInterface::GetEtwMonStatus()
 {
@@ -745,7 +744,7 @@ void uMsgInterface::uMsg_Free()
     {
         SetEvent(g_jobAvailableEvent);
         // SetEvent 并不一定是这个线程
-        WaitForSingleObject(m_topicthread[idx], 500);
+        WaitForSingleObject(m_topicthread[idx], INFINITE);
         CloseHandle(m_topicthread[idx]);
     }
 
@@ -764,7 +763,7 @@ void uMsgInterface::uMsg_Free()
         g_RecvQueueData.pop();
         if (pEtwTaskData)
         {
-            delete[] pEtwTaskData;
+            delete[] reinterpret_cast<char*>(pEtwTaskData);
             pEtwTaskData = nullptr;
         }
     }

@@ -10,6 +10,8 @@
 #include <time.h>
 #include <functional>
 #include <limits>
+#include <atomic>
+#include <chrono>
 #include <atlstr.h>
 
 #include "DataHandler.h"
@@ -24,7 +26,9 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 
-static bool                         g_shutdown = false;
+static std::atomic<bool>            g_shutdown{ false };
+static std::mutex                  g_taskMutex;
+static bool                        g_taskStopping = false;
 static mutex                        g_pipwritecs;
 
 // gloable UserSubQueue
@@ -481,6 +485,9 @@ void DataHandler::SetExitSvcEvent(HANDLE & hexitEvent)
 // Hboat Server Task Handler
 bool DataHandler::PTaskHandlerNotify(const DWORD taskid, const std::string& sData)
 {
+    std::lock_guard<std::mutex> taskLock(g_taskMutex);
+    if (g_taskStopping)
+        return false;
     std::vector<std::string> task_array_data;
     task_array_data.clear();
 
@@ -518,7 +525,7 @@ bool DataHandler::PTaskHandlerNotify(const DWORD taskid, const std::string& sDat
             if (false == uStatus)
             {
                 SingletonUMon::instance()->uMsg_EtwInit();
-                task_array_data.push_back("Success");
+                task_array_data.push_back(SingletonUMon::instance()->GetEtwMonStatus() ? "Success" : "Failure");
             }
         }
         break;
@@ -529,7 +536,7 @@ bool DataHandler::PTaskHandlerNotify(const DWORD taskid, const std::string& sDat
             if (true == uStatus)
             {
                 SingletonUMon::instance()->uMsg_EtwClose();
-                task_array_data.push_back("Success");
+                task_array_data.push_back(SingletonUMon::instance()->GetEtwMonStatus() ? "Failure" : "Success");
             }
         }
         break;
@@ -730,7 +737,8 @@ bool DataHandler::PTaskHandlerNotify(const DWORD taskid, const std::string& sDat
 
         std::string serializbuf = "";
         record->set_data_type(taskid);
-        record->set_timestamp(GetTickCount64());
+        record->set_timestamp(std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
         for(const auto& iter : task_array_data)
         {
             (*MapMessage)["data_type"] = std::to_string(taskid).c_str();
@@ -860,7 +868,10 @@ void DataHandler::KerSublthreadProc()
     do {
         WaitForSingleObject(g_Ker_Queue_Event, INFINITE);
         if (g_shutdown)
+        {
+            SetEvent(g_Ker_Queue_Event);
             break;
+        }
         for (;;)
         {
             std::shared_ptr<USubNode> subwrite;
@@ -874,7 +885,8 @@ void DataHandler::KerSublthreadProc()
             if (!subwrite || !subwrite->data)
                 continue;
             record->set_data_type(subwrite->taskid);
-            record->set_timestamp(GetTickCount64());
+            record->set_timestamp(std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
             (*MapMessage)["data_type"] = to_string(subwrite->taskid);
             (*MapMessage)["udata"] = subwrite->data->c_str(); // json
             serializbuf = record->SerializeAsString();
@@ -908,7 +920,10 @@ void DataHandler::EtwSublthreadProc()
     do {
         WaitForSingleObject(g_Etw_Queue_Event, INFINITE);
         if (g_shutdown || !record)
+        {
+            SetEvent(g_Etw_Queue_Event);
             break;
+        }
         for (;;)
         {
             std::shared_ptr<USubNode> subwrite;
@@ -922,7 +937,8 @@ void DataHandler::EtwSublthreadProc()
             if (!subwrite || !subwrite->data)
                 continue;
             record->set_data_type(subwrite->taskid);
-            record->set_timestamp(GetTickCount64());
+            record->set_timestamp(std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
             (*MapMessage)["data_type"] = to_string(subwrite->taskid);
             (*MapMessage)["udata"] = subwrite->data->c_str(); // json
             serializbuf = record->SerializeAsString();
@@ -958,6 +974,10 @@ bool DataHandler::PipInitAnonymous()
 {
     g_anonymouspipe = std::make_shared<AnonymousPipe>();
     g_anonymouspipe->set_on_read(std::bind(&DataHandler::OnPipMessageNotify, this, std::placeholders::_1, std::placeholders::_2));
+    g_anonymouspipe->set_on_close([] {
+        if (g_ExitEvent)
+            SetEvent(g_ExitEvent);
+    });
     if (!g_anonymouspipe->initPip())
         return false;
     return true;
@@ -1054,7 +1074,7 @@ bool DataHandler::ThreadPool_Free()
         it++)
     {
         SetEvent(g_Ker_Queue_Event);
-        WaitForSingleObject(*it, 1000);
+        WaitForSingleObject(*it, INFINITE);
         CloseHandle(*it);
     }
 
@@ -1070,7 +1090,7 @@ bool DataHandler::ThreadPool_Free()
         it++)
     {
         SetEvent(g_Etw_Queue_Event);
-        WaitForSingleObject(*it, 1000);
+        WaitForSingleObject(*it, INFINITE);
         CloseHandle(*it);
     }
 
@@ -1085,7 +1105,7 @@ bool DataHandler::ThreadPool_Free()
         it++)
     {
         SetEvent(m_jobAvailableEvnet_WriteTask);
-        WaitForSingleObject(*it, 1000);
+        WaitForSingleObject(*it, INFINITE);
         CloseHandle(*it);
     }
 
@@ -1111,5 +1131,11 @@ bool DataHandler::ThreadPool_Free()
     }
 
     return true;
+}
+
+void DataHandler::StopTasks()
+{
+    std::lock_guard<std::mutex> taskLock(g_taskMutex);
+    g_taskStopping = true;
 }
 

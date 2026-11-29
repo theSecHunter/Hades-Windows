@@ -29,6 +29,7 @@
 
 #include <ntddk.h>
 #include <stdlib.h>
+#include <wdmsec.h>
 
 
 #define NF_TCP_PACKET_BUF_SIZE 8192
@@ -1048,22 +1049,14 @@ VOID devctrl_clean()
 }
 VOID devctrl_free()
 {
+	devctrl_clean();
+	ExDeleteNPagedLookasideList(&g_IoQueryList);
 	if (g_deviceControl)
 	{
 		IoDeleteDevice(g_deviceControl);
 		g_deviceControl = NULL;
 		IoDeleteSymbolicLink(&g_devicesyslink);
 	}
-	devctrl_setShutdown();
-	devctrl_setMonitor(FALSE);
-	Process_Free();
-	Thread_Free();
-	Imagemod_Free();
-	Register_Free();
-	if(g_version)
-		File_Free();
-	Wmi_Free();
-	Session_Free();
 }
 VOID devctrl_setShutdown()
 {
@@ -1173,9 +1166,6 @@ NTSTATUS devctrl_dispatch(IN PDEVICE_OBJECT DeviceObject, IN PIRP irp)
 		// Process Ips: 进程名列表
 		case CTL_DEVCTRL_IPS_SETPROCESSNAME:
 		{
-			Process_SetIpsMonitor(FALSE);
-			Process_SetIpsModEx(0);
-			utiltools_sleep(500);
 			return rProcess_SetIpsProcessName(irp, irpSp);
 		}
 		// Process Ips: 模式
@@ -1184,22 +1174,16 @@ NTSTATUS devctrl_dispatch(IN PDEVICE_OBJECT DeviceObject, IN PIRP irp)
 		// Register Ips: 进程名列表
 		case CTL_DEVCTRL_IPS_SETREGISTERNAME:
 		{
-			Register_SetIpsMonitor(FALSE);
-			utiltools_sleep(500);
 			return rRegister_SetIpsProcessName(irp, irpSp);
 		}
 		// Directory Ips: 进程名/目录列表
 		case CTL_DEVCTRL_IPS_SETDIRECTORYRULE:
 		{
-			FsFltSetDirectoryIpsMonitor(FALSE);
-			utiltools_sleep(500);
 			return rDirectory_SetIpsDirectRule(irp, irpSp);
 		}
 		// ThreadInject Ips: 进程名
 		case CTL_DEVCTRL_IPS_SETTHREADINJECTNAME:
 		{			
-			Thread_SetIpsMonitor(FALSE);
-			utiltools_sleep(500);
 			return rThrInject_SetIpsProcessName(irp, irpSp);
 		}
 		// Rootkit Data
@@ -1250,17 +1234,26 @@ NTSTATUS devctrl_dispatch(IN PDEVICE_OBJECT DeviceObject, IN PIRP irp)
 }
 NTSTATUS devctrl_ioInit(PDRIVER_OBJECT DriverObject) {
 	NTSTATUS status = STATUS_SUCCESS;
+	static const GUID deviceClass = { 0x6d3cd6a9, 0xc3d4, 0x4fbd, { 0x9c, 0x95, 0x33, 0x98, 0x92, 0xa8, 0x1c, 0x10 } };
+	UNICODE_STRING sddl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+	InitializeListHead(&g_pendedIoRequests);
+	InitializeListHead(&g_IoQueryHead);
+	KeInitializeSpinLock(&g_IoQueryLock);
+	VerifierExInitializeNPagedLookasideList(&g_IoQueryList, NULL, NULL, 0, sizeof(NF_QUEUE_ENTRY), 'IOMM', 0);
+	KeInitializeEvent(&g_ioThreadEvent, SynchronizationEvent, FALSE);
 
 	// Create Device
 	RtlInitUnicodeString(&g_devicename, L"\\Device\\Sysmondrv_hades");
 	RtlInitUnicodeString(&g_devicesyslink, L"\\DosDevices\\Sysmondrv_hades");
-	status = IoCreateDevice(
+	status = IoCreateDeviceSecure(
 		DriverObject,
 		0,
 		&g_devicename,
 		FILE_DEVICE_UNKNOWN,
 		FILE_DEVICE_SECURE_OPEN,
 		FALSE,
+		&sddl,
+		&deviceClass,
 		&g_deviceControl);
 	if (!NT_SUCCESS(status)) {
 		return status;
@@ -1275,20 +1268,6 @@ NTSTATUS devctrl_ioInit(PDRIVER_OBJECT DriverObject) {
 
 	g_deviceControl->Flags &= ~DO_DEVICE_INITIALIZING;
 	g_deviceControl->Flags |= DO_DIRECT_IO;
-
-	InitializeListHead(&g_pendedIoRequests);
-	InitializeListHead(&g_IoQueryHead);
-	KeInitializeSpinLock(&g_IoQueryLock);
-
-	VerifierExInitializeNPagedLookasideList(
-		&g_IoQueryList,
-		NULL,
-		NULL,
-		0,
-		sizeof(NF_QUEUE_ENTRY),
-		'IOMM',
-		0
-	);
 
 	HANDLE threadHandle;
 	KeInitializeEvent(
@@ -1323,13 +1302,18 @@ NTSTATUS devctrl_ioInit(PDRIVER_OBJECT DriverObject) {
 			NULL
 		);
 		ASSERT(NT_SUCCESS(status));
+		if (!NT_SUCCESS(status))
+		{
+			devctrl_setShutdown();
+			KeSetEvent(&g_ioThreadEvent, IO_NO_INCREMENT, FALSE);
+			ZwWaitForSingleObject(threadHandle, FALSE, NULL);
+		}
+		ZwClose(threadHandle);
 	}
 	return status;
 }
 void devctrl_ioThreadFree() {
-
-	devctrl_clean();
-	ExDeleteNPagedLookasideList(&g_IoQueryList);
+	devctrl_setShutdown();
 
 	// clsoe process callback
 	if (g_ioThreadObject) {

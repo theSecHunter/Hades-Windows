@@ -64,7 +64,8 @@ static DWORD WINAPI HadesAgentActiveCheckThread(LPVOID lpThreadParameter)
 				SetEvent(g_SvcExitEvent);
 			break;
 		}
-		Sleep(5000);
+		if (WaitForSingleObject(g_SvcExitEvent, 5000) != WAIT_TIMEOUT)
+			break;
 	}
 	return 0;
 }
@@ -74,7 +75,10 @@ int main(int argc, char* argv[])
 	// 单进程模式
 	const HANDLE hExit = OpenEvent(EVENT_ALL_ACCESS, FALSE, L"Global\\HadesSvc_EVNET_EXIT");
 	if (hExit)
+	{
+		CloseHandle(hExit);
 		return 0;
+	}
 
 #ifndef _TEST
 	// Check HadesAgent Process
@@ -84,26 +88,26 @@ int main(int argc, char* argv[])
 	if (!IsProcessExist(L"HadesAgent.exe"))
 #endif
 		return 0;
-	HANDLE hThread = CreateThread(NULL, NULL, HadesAgentActiveCheckThread, NULL, 0, 0);
-	if (hThread)
-		CloseHandle(hThread);
 #endif
 
 	// HadesSvc Exit Event - HadesSvc
-	g_SvcExitEvent = CreateEvent(NULL, FALSE, FALSE, L"Global\\HadesSvc_EVNET_EXIT");
+	g_SvcExitEvent = CreateEvent(NULL, TRUE, FALSE, L"Global\\HadesSvc_EVNET_EXIT");
 	if (!g_SvcExitEvent)
 		return 0;
-
-	// Init PipConnect
-	true == SingletonDataHandler::instance()->PipInitAnonymous() ? gpip_send = true : gpip_send = false;
-	if (!gpip_send)
+	if (GetLastError() == ERROR_ALREADY_EXISTS)
 	{
-		SingletonDataHandler::instance()->PipFreeAnonymous();
+		CloseHandle(g_SvcExitEvent);
+		g_SvcExitEvent = nullptr;
 		return 0;
 	}
 
 	// Init Recv Etw/Kernel Data
-	SingletonDataHandler::instance()->ThreadPool_Init();
+	if (!SingletonDataHandler::instance()->ThreadPool_Init())
+	{
+		CloseHandle(g_SvcExitEvent);
+		g_SvcExitEvent = nullptr;
+		return 1;
+	}
 
 	// Set Exit Event
 	SingletonDataHandler::instance()->SetExitSvcEvent(g_SvcExitEvent);
@@ -111,6 +115,16 @@ int main(int argc, char* argv[])
 
 	SingletonUMon::instance()->uMsg_Init();
 	SingletonKerMon::instance()->kMsg_Init();
+	gpip_send = SingletonDataHandler::instance()->PipInitAnonymous();
+	HANDLE hAgentThread = nullptr;
+#ifndef _TEST
+	if (gpip_send)
+		hAgentThread = CreateThread(NULL, 0, HadesAgentActiveCheckThread, NULL, 0, nullptr);
+	if (!hAgentThread)
+		SetEvent(g_SvcExitEvent);
+#endif
+	if (!gpip_send)
+		SetEvent(g_SvcExitEvent);
 
 	// Debug Test
 	if (true == gpip_send && (true == kerne_rootkit || true == kerne_mon))
@@ -158,10 +172,7 @@ int main(int argc, char* argv[])
 
 	// WaitFor AgentEvent Exit
 	WaitForSingleObject(g_SvcExitEvent, INFINITE);
-	if (g_SvcExitEvent) {
-		CloseHandle(g_SvcExitEvent);
-		g_SvcExitEvent = nullptr;
-	}
+	SingletonDataHandler::instance()->StopTasks();
 
 	if (SingletonUMon::instance()->GetEtwMonStatus())
 		SingletonUMon::instance()->uMsg_EtwClose();
@@ -172,12 +183,17 @@ int main(int argc, char* argv[])
 	Sleep(1000);
 	if (SingletonKerMon::instance()->GetKerInitStatus())
 		SingletonKerMon::instance()->DriverFree();
-	if (gpip_send) {
-		SingletonDataHandler::instance()->PipFreeAnonymous();
-	}
-
 	SingletonUMon::instance()->uMsg_Free();
 	SingletonKerMon::instance()->kMsg_Free();
+	SingletonDataHandler::instance()->ThreadPool_Free();
+	SingletonDataHandler::instance()->PipFreeAnonymous();
+	if (hAgentThread)
+	{
+		WaitForSingleObject(hAgentThread, INFINITE);
+		CloseHandle(hAgentThread);
+	}
+	CloseHandle(g_SvcExitEvent);
+	g_SvcExitEvent = nullptr;
 	return 0;
 }
 

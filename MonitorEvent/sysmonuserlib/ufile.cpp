@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include "ufile.h"
 #include <string>
+#include <mutex>
 #include <atlstr.h>
 #include <vector>
 #include <sysinfo.h>
@@ -10,6 +11,7 @@ using namespace std;
 
 static DWORD g_FileCount = 0, dwAllSize = 0;
 static PUDriectFile g_pDriectFileInfo = NULL;
+static std::mutex g_directoryLock;
 
 UFile::UFile()
 {
@@ -99,10 +101,15 @@ void SearchDir(const std::string& strDir, int bSub, std::vector<std::string>& pa
 	return;
 }
 */
-const bool EnumDriectFile(CString Path, LPVOID outbuf)
+static const bool EnumDriectFile(CString Path, LPVOID outbuf, unsigned int depth = 0)
 {
 	// MAX 0x4096
-	if (g_FileCount >= 0x4090)
+	if (g_FileCount >= 0x4090 || depth >= 64)
+		return true;
+
+	const DWORD attributes = GetFileAttributes(Path);
+	if (attributes == INVALID_FILE_ATTRIBUTES ||
+		(attributes & FILE_ATTRIBUTE_REPARSE_POINT))
 		return true;
 
 	if (!g_pDriectFileInfo)
@@ -117,17 +124,23 @@ const bool EnumDriectFile(CString Path, LPVOID outbuf)
 		// 2. 递归循环
 		do
 		{
+			if (g_FileCount >= 0x4090)
+				break;
+			if (FileData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+				continue;
 			if (FileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
 			{
 				if (CString(".") != FileData.cFileName && CString("..") != FileData.cFileName)
-					EnumDriectFile(Path + CString("\\") + FileData.cFileName, outbuf);
+					EnumDriectFile(Path + CString("\\") + FileData.cFileName, outbuf, depth + 1);
 			}
 			// 3. 不是文件就输出文件信息
 			else
 			{
 				// file path
-				lstrcpyW(g_pDriectFileInfo[g_FileCount].filename, FileData.cFileName);
-				lstrcpyW(g_pDriectFileInfo[g_FileCount].filepath, Path + CString("\\") + FileData.cFileName);
+				lstrcpynW(g_pDriectFileInfo[g_FileCount].filename, FileData.cFileName,
+					_countof(g_pDriectFileInfo[g_FileCount].filename));
+				lstrcpynW(g_pDriectFileInfo[g_FileCount].filepath, Path + CString("\\") + FileData.cFileName,
+					_countof(g_pDriectFileInfo[g_FileCount].filepath));
 				// file all Size
 				g_pDriectFileInfo[g_FileCount].filesize = FileData.nFileSizeLow;
 				dwAllSize += FileData.nFileSizeLow;
@@ -227,6 +240,9 @@ const bool UFile::uf_GetFileInfo(char* pFilepath, LPVOID pData)
 
 const bool UFile::uf_GetDirectoryFile(char* pDriPath, LPVOID pData)
 {
+	if (!pDriPath || !*pDriPath || !pData)
+		return false;
+	std::lock_guard<std::mutex> guard(g_directoryLock);
 	g_pDriectFileInfo = NULL;
 	g_FileCount = 0, dwAllSize = 0;
 	PUDriectInfo pDirinfo = (PUDriectInfo)pData;
@@ -238,6 +254,7 @@ const bool UFile::uf_GetDirectoryFile(char* pDriPath, LPVOID pData)
 	pDirinfo->FileNumber = g_FileCount;
 
 	g_FileCount = 0; dwAllSize = 0;
+	g_pDriectFileInfo = NULL;
 	if (pDirinfo->FileNumber)
 		return true;
 	else

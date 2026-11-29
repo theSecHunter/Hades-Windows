@@ -383,13 +383,13 @@ NTSTATUS FsMiniCleanup()
 
 NTSTATUS FsMiniFree()
 {
-    FsMiniCleanup();
     if ((TRUE == g_fltregstatus) && g_FltServerPortEvnet)
     {
         FltUnregisterFilter(g_FltServerPortEvnet);
         g_FltServerPortEvnet = NULL;
         g_fltregstatus = FALSE;
     }
+    FsMiniCleanup();
     return STATUS_SUCCESS;
 }
 
@@ -402,11 +402,6 @@ NTSTATUS FsMiniStartFilter()
         return STATUS_UNSUCCESSFUL;
 
     NTSTATUS status = FltStartFiltering(g_FltServerPortEvnet);
-    if (!NT_SUCCESS(status)) {
-
-        FltUnregisterFilter(g_FltServerPortEvnet);
-    }
-
     return status;
 }
 

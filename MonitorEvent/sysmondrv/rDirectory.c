@@ -1,6 +1,7 @@
 #include "public.h"
 #include "rDirectory.h"
 #include "utiltools.h"
+#include "rulelist.h"
 #include <stdlib.h>
 
 static	PWCHAR					g_reg_ipsProcNameBlackList = NULL;
@@ -145,103 +146,18 @@ BOOLEAN rDirectory_IsIpsDirectNameInList(_In_ const PWCHAR FileDirectPath, BOOLE
 }
 NTSTATUS rDirectory_SetIpsDirectRule(PIRP irp, PIO_STACK_LOCATION irpSp)
 {
-	NTSTATUS status = STATUS_SUCCESS;
-	PVOID inputBuffer = irp->AssociatedIrp.SystemBuffer;
-	ULONG inputBufferLength = irpSp->Parameters.DeviceIoControl.InputBufferLength;
-	do 
-	{
-		if ((NULL == inputBuffer) || (inputBufferLength < sizeof(WCHAR)))
-		{
-			status = STATUS_INVALID_PARAMETER;
-			break;
-		}
-
-		ULONG i = 0;
-		PWCHAR p1 = NULL, p2 = NULL;
-		p1 = (PWCHAR)inputBuffer;
-		if(!p1 || (NULL == p1))
-		{
-			status = STATUS_INVALID_PARAMETER;
-			break;
-		}
-		if (!NT_SUCCESS(MmIsAddressValid(p1))) {
-			status = STATUS_INVALID_MEMBER;
-			break;
-		}
-
-		const CHAR chrflag = p1[0];
-		const int dwflag = atoi(&chrflag);
-		rDirectory_IpsCleanEx(dwflag);
-
-		p2 = VerifierExAllocatePoolTag(inputBufferLength + 1, MEM_TAG_DK);
-		if (NULL == p2 || (!p2))
-		{
-			status = STATUS_INSUFFICIENT_RESOURCES;
-			break;
-		}
-		if (!NT_SUCCESS(MmIsAddressValid(p2))) {
-			status = STATUS_INVALID_MEMBER;
-			break;
-		}
-
-		PWCHAR pwPtr = NULL;
-		pwPtr = p1 + 1;
-		if (!pwPtr || (pwPtr == NULL)) {
-			status = STATUS_INSUFFICIENT_RESOURCES;
-			break;
-		}
-		if (!NT_SUCCESS(MmIsAddressValid(pwPtr))) {
-			status = STATUS_INVALID_MEMBER;
-			break;
-		}
-
-		unsigned int nProcessLen = inputBufferLength - sizeof(WCHAR);
-		RtlCopyMemory(p2, pwPtr, nProcessLen);
-
-		nProcessLen >>= 1;
-		for (i = 0; i < nProcessLen; i++)
-		{
-			const WCHAR* pCompare = &p2[i];
-			if (*pCompare == L'|')
-				p2[i] = 0;
-		}
-		if (!NT_SUCCESS(MmIsAddressValid(p2)))
-			break;
-		switch (dwflag)
-		{
-			case 1:
-			{
-				p1 = g_reg_ipsProcNameWhiteList;
-				g_reg_ipsProcNameWhiteList = p2;
-			}
-			break;
-			case 2:
-			{
-				p1 = g_reg_ipsDirectNameWhiteList;
-				g_reg_ipsDirectNameWhiteList = p2;
-
-			}
-			break;
-			case 3:
-			{
-				p1 = g_reg_ipsProcNameBlackList;
-				g_reg_ipsProcNameBlackList = p2;
-			}
-			break;
-			case 4:
-			{
-				p1 = g_reg_ipsDirectNameBlackList;
-				g_reg_ipsDirectNameBlackList = p2;
-			}
-			break;
-		}
-		if (p1)
-			ExFreePool(p1);
-	} while (FALSE);
-
-	irp->IoStatus.Status = status;
-	irp->IoStatus.Information = 0;
-	IoCompleteRequest(irp, IO_NO_INCREMENT);
-	return status;
+    PWCHAR* destination = NULL;
+    const PWCHAR input = irp->AssociatedIrp.SystemBuffer;
+    if (input && irpSp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(WCHAR))
+    {
+        switch (input[0])
+        {
+        case L'1': destination = &g_reg_ipsProcNameWhiteList; break;
+        case L'2': destination = &g_reg_ipsDirectNameWhiteList; break;
+        case L'3': destination = &g_reg_ipsProcNameBlackList; break;
+        case L'4': destination = &g_reg_ipsDirectNameBlackList; break;
+        }
+    }
+    return HadesSetRuleList(irp, irpSp, destination, &g_reg_ipsNameListlock, sizeof(WCHAR));
 }
 
